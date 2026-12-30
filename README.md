@@ -28,6 +28,8 @@ Live multi-checkpoint evaluation currently covers `Qwen/Qwen3-0.6B` (`c1899de`) 
 
 Full experimental protocols, checkpoint provenance, and statistical tables are in [`docs/BENCHMARK_REPORT.md`](docs/BENCHMARK_REPORT.md) and [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
 
+Companion Hugging Face dataset: [`nabilbw/llm-eval-quant-regressions`](https://huggingface.co/datasets/nabilbw/llm-eval-quant-regressions) (Apache-2.0; 8 configs, 4,933 rows, 5 synthetic binary fixtures) bundles the structured MLX/GPTQ/GGUF `IQ1_M` audit receipts, Gram conditioning diagnostics, tiny synthetic safetensors/GGUF fixtures, and paired `evalcheck` regression tables.
+
 ---
 
 ## Install
