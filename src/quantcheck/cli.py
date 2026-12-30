@@ -221,7 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _handle_missing_mlx(exc: ModuleNotFoundError) -> int:
     sys.stderr.write(
         f"quantcheck: live MLX backend requires `mlx` and `mlx-lm` ({exc}). "
-        'Install on Apple Silicon with `pip install "quantcheck[mlx]"`, '
+        'Install on Apple Silicon with `pip install "quantcheck[mlx] @ git+https://github.com/na-dev-12/quantcheck.git"`, '
         "or use offline traces / `--openai-url`.\n"
     )
     return 2

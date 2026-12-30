@@ -122,7 +122,7 @@ def run_release_gate(
         if live_mlx and weights_fmt == "safetensors" and not mlx_available:
             extra_advisories.append(
                 "gate: mlx / mlx-lm not installed; skipped live MLX behavioral gates "
-                "(install `quantcheck[mlx]` on Apple Silicon or supply offline traces)"
+                "(install the [mlx] extra from git+https://github.com/na-dev-12/quantcheck.git on Apple Silicon or supply offline traces)"
             )
         elif live_mlx and weights_fmt != "safetensors":
             extra_advisories.append(

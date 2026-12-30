@@ -46,8 +46,8 @@ Mean token-level forward KL was computed across `387` teacher-forced continuatio
 ## Usage
 
 ```sh
-# Local safetensors + Apple Silicon MLX
-pip install -e ".[mlx]"
+# Local safetensors + Apple Silicon MLX (install from GitHub, not PyPI)
+pip install "quantcheck[mlx] @ git+https://github.com/na-dev-12/quantcheck.git"
 quantcheck gate /path/to/mlx-checkpoint \
   --ref /path/to/bf16-base \
   --prefix "The correct answer is **" \
@@ -55,7 +55,7 @@ quantcheck gate /path/to/mlx-checkpoint \
   --md-out scorecard.md
 
 # NumPy-only adapters (GGUF IQ1_M verified on 2 public files; general GGUF/remote/HTTP experimental)
-pip install -e .
+pip install "git+https://github.com/na-dev-12/quantcheck.git"
 quantcheck weights /path/to/model-Q4_K_M.gguf
 quantcheck weights hf://mlx-community/Qwen3-0.6B-4bit/model.safetensors@73e3e38
 quantcheck chat  --openai-url http://127.0.0.1:8080 --model my-model

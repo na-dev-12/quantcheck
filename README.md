@@ -32,11 +32,17 @@ Full experimental protocols, checkpoint provenance, and statistical tables are i
 
 Requires Python 3.10+. The core package depends only on `numpy`; offline safetensors/GGUF scanning, HTTP `206` Range scanning, OpenAI-compatible HTTP checks, offline trace grading, and `llama.cpp` memory audits run without MLX or a GPU.
 
-```sh
-# Portable core install (Linux / macOS / CI — NumPy only)
-pip install -e .
+Install directly from GitHub (do not run bare `pip install quantcheck`; the `quantcheck` name on PyPI belongs to an unrelated third-party package):
 
-# Apple Silicon local MLX backend (enables live kl / order / chat / runtime gates)
+```sh
+# Portable core install from GitHub (Linux / macOS / CI — NumPy only)
+pip install "git+https://github.com/na-dev-12/quantcheck.git"
+
+# Apple Silicon local MLX backend from GitHub (enables live kl / order / chat / runtime gates)
+pip install "quantcheck[mlx] @ git+https://github.com/na-dev-12/quantcheck.git"
+
+# Editable install from a local clone
+pip install -e .
 pip install -e ".[mlx]"
 ```
 
