@@ -21,8 +21,10 @@ Live multi-checkpoint evaluation currently covers `Qwen/Qwen3-0.6B` (`c1899de`) 
 3. **Prompt-unconstrained MCQ tail noise vs. BF16-relative order collapse (`quantcheck order`):**
    Unprefixed bare-letter MCQ prompts left even BF16 at `17.97%` median `{A,B,C,D}` probability mass (`680/2,376` both-right, `1,305` A/A on ARC-Easy). `quantcheck order` flags median letter mass `< 50%` as `UNCONSTRAINED_TAIL_NOISE` and scores paired forward/reversed accuracy with 95% Wilson CIs, tie bounds, and BF16-relative exact McNemar tests. Adding the constraining prefix `The correct answer is **` raised letter mass to `99.99%` and moved same-item ARC-Challenge (`1,406` Qs) both-right accuracy from `91 → 601` on `GPTQ Refined` and `377 → 605` on `Calibrated`.
 
-4. **Hardware kernel drift & affine tie-break provenance separated as advisories (`quantcheck runtime`, `quantcheck fingerprint`):**
+4. **Hardware kernel drift, affine tie-break provenance, and multi-shard weight diffs separated as advisories (`quantcheck runtime`, `quantcheck fingerprint`):**
    Identical BF16 weights quantized with 4-bit group-64 affine settings diverge between MLX CPU (`std::rint`, ties-to-even, `scale = −9.5625`) and Metal (`round`, ties-away-from-zero, `scale = −8.5`) on `1,319,596 / 595,984,384` decoded values (`54,275` same-code value shifts; `6,463` code `8 → 9` shifts decoding to `0.0`), giving `0.0174` nats opening-token forward KL (`95% CI [0.0069, 0.0294]`, `~2.7–2.8%` of the magnitude of `0.62–0.65` nats opening-token 4-bit KLD) and `2/32` top-1 flips (`95% Wilson CI [1.7%, 20.2%]`). In `B=1` vs. `B=8` M5 Max batch controls, `B=1` right-padding (+8) showed `0/151,936` changed logits on prompt 0 while unpadded `B=1` vs. `B=8` shifted logits on unquantized BF16 itself (`max Δ = 0.625`). Reporting runtime drift and tie-break provenance as non-blocking advisories keeps hardware rounding separate from weight corruption.
+
+   **Multi-shard comparison & scorecard reporting (`v0.4.0`):** `fingerprint --compare` and `gate --compare` now index tensors across every local `.safetensors` shard on each side instead of comparing only shard `0`. Traversing tensors in the first checkpoint's file order with a bounded 4-shard per-side `memmap` cache cut `np.memmap` calls from `96 → 16` on an interleaved 48-layer / 8-shard layout while matching `16/16` resharded layout pairs (`56/128` changed decoded values) and detecting a controlled single-bit BF16 scale edit (`1` changed scale, `0` changed codes) in shard 2 via all `63` resulting same-code decoded-weight shifts on repacked public `Qwen3-0.6B-4bit` (`2,097,152` positions) and `Qwen3-14B-4bit` (`10,240` positions) fixtures (no defect in the published Hub models). Complete per-shard digests appear in `diff.shards_a` and `diff.shards_b`, and the `gate` Markdown scorecard reports changed codes, changed decoded values (`same code=...`), and bytewise-changed non-4-bit tensors separately so code or float changes are never masked when `changed_value_same_code == 0`.
 
 Full experimental protocols, checkpoint provenance, and statistical tables are in [`docs/BENCHMARK_REPORT.md`](docs/BENCHMARK_REPORT.md) and [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
 
@@ -45,6 +47,21 @@ pip install "quantcheck[mlx] @ git+https://github.com/na-dev-12/quantcheck.git"
 pip install -e .
 pip install -e ".[mlx]"
 ```
+
+---
+
+## GitHub Actions
+
+Gate local `.safetensors` checkpoints, `.gguf` builds, or single-file `hf://` shards in CI in 5 lines:
+
+```yaml
+- uses: na-dev-12/quantcheck@v0.4.0
+  with:
+    target: ./model-Q4_K_M.gguf
+    strict: "true"
+```
+
+The composite action targets POSIX runners (`ubuntu-latest` / `macos-latest`), installs `quantcheck` from the normalized local `$GITHUB_ACTION_PATH` into an isolated temporary virtual environment (never using the unrelated PyPI `quantcheck` package), passes all inputs strictly through `env:` variables without shell interpolation, and writes a Markdown summary to `$GITHUB_STEP_SUMMARY`. Optional inputs include `command` (`weights` default, `gate`, or `fingerprint`), `compare`, `fail-on-zero-scales`, `offline` (default `"true"` for `gate`), `json-out`, `md-out`, `step-summary`, `hf-token` (exported via `HF_TOKEN`, never on the CLI), `setup-python`, and `python-version`; outputs expose `status`, `exit-code`, `json-path`, and `md-path`.
 
 ---
 
@@ -78,6 +95,8 @@ quantcheck chat --model /path/to/quantized-ckpt
 quantcheck runtime --model /path/to/quantized-ckpt --ref /path/to/bf16-base
 quantcheck fingerprint /path/to/quantized-ckpt --mlx-probe --compare /path/to/baseline-ckpt
 ```
+
+Local `--compare` matches tensors across every safetensors file per checkpoint, validates `model.safetensors.index.json` when present (without opening paths outside discovered files), and detects shards replaced mid-comparison. Duplicate names or inconsistent file assignments stop `fingerprint` with exit 2, while `gate` records an advisory error. For every path and hash, read `shards_a` and `shards_b` under `diff` (or `runtime_diagnostics.fingerprint.diff` in `gate`), since the legacy `path_a`, `sha256_a`, `path_b` and `sha256_b` describe only file one.
 
 ### Experimental adapters (GGUF verified on 2 public `IQ1_M` files + synthetic fixtures; remote & HTTP unit-tested on mocks)
 
@@ -127,7 +146,7 @@ Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advi
 | **Artifact Gate 3** | `quantcheck order` | Verified on `Qwen3-0.6B` MLX & traces; `experimental` on OpenAI HTTP | Paired forward/reversed MCQ accuracy, 95% Wilson CIs, `< 50%` median letter-mass `UNCONSTRAINED_TAIL_NOISE` check, tie bounds (`first`/`last`/`unique`), and BF16-relative exact McNemar deltas. |
 | **Artifact Gate 4** | `quantcheck chat` | Verified on `Qwen3-0.6B` MLX & traces; `experimental` on OpenAI HTTP | Dynamically discovered control/reasoning/tool tokens (`added_tokens_decoder`), `enable_thinking=False` leak rate + 95% Wilson CI, EOS stop count, and 3× repeating n-gram loops. |
 | **Deployment Check** | `quantcheck memory` | Verified on `Qwen4-35B-A3B` `llama.cpp` logs | Opt-in `--budget-mib` and `> 2 MiB` self-accounting check (`deployment_verdict`); auxiliary GPU categories (e.g. `rotation`) log as `INFO`. |
-| **Runtime Advisories** | `quantcheck runtime`, `fingerprint` | Verified on M5 Max / H200 / GB10 | Non-blocking `B=1` vs. `B=N` drift with BF16 control & right-padding check, 512-offset/row-count kernel probes, shard SHA-256 receipts, live CPU-vs-GPU tie-break witness, and decoded-float32 vs. packed-code diff (`BF16`/`F16`/`F32`). |
+| **Runtime Advisories** | `quantcheck runtime`, `fingerprint` | Verified on M5 Max / H200 / GB10 | Non-blocking `B=1` vs. `B=N` drift with BF16 control & right-padding check, 512-offset/row-count kernel probes, shard SHA-256 receipts, live CPU-vs-GPU tie-break witness, and multi-shard decoded-float32 vs. packed-code diff (`BF16`/`F16`/`F32`) with full per-shard provenance (`shards_a`/`shards_b`). |
 
 ---
 
@@ -136,6 +155,7 @@ Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advi
 - Live multi-checkpoint validation covers one model family and size (`Qwen/Qwen3-0.6B` on Apple M5 Max), supplemented by H200 and DGX Spark GB10 kernel sweeps and `Qwen4-35B-A3B` `llama.cpp` memory logs.
 - Scale-tier KL thresholds for `2B–14B` and `14B+` are unvalidated heuristic defaults until multi-scale Hub calibration runs; pass `--max-mean-kl` for explicit policy control.
 - GGUF scale scanning checks super-block scales (`d`, and `dmin` where present) plus unquantized float tensors (`F16`/`BF16`/`F32`/`F64`). For `IQ1_M`, that covers the 16-bit FP16 scale out of 448 bits per block (matching `ggml_validate_row_data` finiteness checks); compare file SHA-256 digests to catch arbitrary payload drift. In GGUF JSON output, `checked_quant_blocks` is the canonical super-block counter; `checked_4bit_groups` is retained as a legacy alias of `checked_quant_blocks` and does not imply 4-bit weights or value-bit checks. Finite GGUF FP16/F32 subnormal scales are recorded in `subnormal_scale_detail` and `info_notes` without triggering `WARN` (unlike safetensors BF16/group scales, `llama.cpp` K/IQ super-block FP16 scales are pre-divided by sub-block multipliers and routinely fall below the FP16 normal floor of `6.1e-5` on valid checkpoints), whereas exact-zero super-block scales emit `WARN` (`exit 0` by default; `exit 2` under `--strict` or `--fail-on-zero-scales`, even when `ggml` accepts a valid zero block). Big-endian hosts and multi-shard split GGUF models are untested.
+- Local multi-shard `fingerprint --compare` and `gate --compare` scan every `.safetensors` file in each directory (expecting one checkpoint per directory, validating `model.safetensors.index.json` when present without opening index-supplied paths) and unpack MLX 4-bit triples (`U32` weights with `.scales`/`.biases`, 8 nibbles per word); non-4-bit MLX bitwidths are not separately decoded from `config.json`, and multi-GB throughput and peak RSS on 8B–70B+ sharded directories remain untested. The reusable GitHub Action requires POSIX runners (`ubuntu-latest` / `macos-latest`).
 - Remote `hf://` scanning inspects a single safetensors file per call (default `model.safetensors`; multi-shard `model.safetensors.index.json` traversal is planned for a future release) and reads ~11.1% of bytes on a real group-64 checkpoint (scales + biases before norms/headers; `<5%` on the synthetic 256 KB unit-test fixture).
 - Passing `quantcheck` is a pre-upload integrity check, not a substitute for full generative coding, math, or long-context evaluation.
 
@@ -148,7 +168,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-`58/58` tests pass on Apple Silicon (`[mlx,dev]`); `56 passed, 2 skipped` run in portable NumPy-only Linux CI across Python 3.10, 3.11, and 3.12, plus an isolated wheel build and non-checkout install test.
+`83/83` tests pass on Apple Silicon (`[mlx,dev]`); `81 passed, 2 skipped` run in portable NumPy-only Linux CI across Python 3.10, 3.11, and 3.12, alongside an isolated wheel build test and a live `test-action` job exercising `./` against clean and planted-NaN safetensors/GGUF fixtures.
 
 ## License
 

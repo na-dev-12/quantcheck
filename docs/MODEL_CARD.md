@@ -12,7 +12,7 @@ tags:
 license: apache-2.0
 ---
 
-# `quantcheck` (v0.3.0): Pre-Release Integrity Gate & BF16-Controlled Reference Study
+# `quantcheck` (v0.4.0): Pre-Release Integrity Gate & BF16-Controlled Reference Study
 
 This card summarizes checkpoint identities, measured gate outcomes, and release decisions from the `Qwen/Qwen3-0.6B` (`c1899de`) diagnostic study conducted with `quantcheck` on Apple M5 Max (`applegpu_g17s`, `MLX 0.33.0`, `mlx-lm 0.32.2`, `NumPy 2.6.0`, Python `3.12.16`), along with v0.3.0 GGUF `IQ1_M` verification on two public Apache-2.0 GGUF checkpoints. For full protocols, group cross-tabulations, GGUF `IQ1_M` receipts, and hardware kernel sweeps, see [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
@@ -60,6 +60,15 @@ quantcheck weights /path/to/model-Q4_K_M.gguf
 quantcheck weights hf://mlx-community/Qwen3-0.6B-4bit/model.safetensors@73e3e38
 quantcheck chat  --openai-url http://127.0.0.1:8080 --model my-model
 quantcheck order --openai-url http://127.0.0.1:8080 --model my-model --prefix "The correct answer is **"
+```
+
+Or drop the reusable GitHub Action into CI:
+
+```yaml
+- uses: na-dev-12/quantcheck@v0.4.0
+  with:
+    target: ./model-Q4_K_M.gguf
+    strict: "true"
 ```
 
 ---

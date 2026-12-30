@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import platform
 import sys
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .weights import read_safetensors_header, resolve_safetensors_paths, sha256_file
+
+
+_DIFF_ROW_CHUNK = 2048
 
 
 def _raw_float_view_2d(raw: np.ndarray, dtype: str, rows: int, cols: int) -> np.ndarray:
@@ -110,11 +116,74 @@ def run_affine_tiebreak_probe_mlx() -> dict[str, Any]:
     }
 
 
+class _ShardSet:
+    """Pin shard membership and metadata to detect concurrent changes during a diff."""
+
+    def __init__(self, target: Path):
+        self.target = target
+        self.paths = resolve_safetensors_paths(target)
+        self.index = target / "model.safetensors.index.json" if target.is_dir() else None
+        self.before = self._state(self.paths)
+
+    def _state(self, paths: list[Path]) -> dict[Path, tuple[int, ...]]:
+        state = {}
+        files = paths + ([self.index] if self.index and self.index.is_file() else [])
+        for path in files:
+            s = path.stat()
+            state[path] = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        return state
+
+    def check(self) -> None:
+        try:
+            if self._state(resolve_safetensors_paths(self.target)) == self.before:
+                return
+        except FileNotFoundError:
+            pass
+        raise ValueError(f"Checkpoint changed during comparison: {self.target.name!r}")
+
+
+def _index_shards(source: _ShardSet) -> tuple[dict[str, Any], Callable[[str], np.ndarray]]:
+    header: dict[str, Any] = {}
+    locations: dict[str, tuple[Path, int]] = {}
+    for path in source.paths:
+        offset, _, _, tensors = read_safetensors_header(path)
+        for name, spec in tensors.items():
+            if name in locations:
+                raise ValueError(f"Duplicate tensor {name!r} in {locations[name][0].name!r} and {path.name!r}")
+            header[name] = spec
+            locations[name] = path, offset
+
+    if source.index is not None and source.index in source.before:
+        # Compare the index strictly against files already discovered; never open paths supplied by the index.
+        try:
+            index = json.loads(source.index.read_bytes())
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON in {source.index.name!r} in {source.target.name!r}") from exc
+        actual = {name: path.name for name, (path, _) in locations.items()}
+        if not isinstance(index, dict) or index.get("weight_map") != actual:
+            raise ValueError(f"Tensor ownership differs from {source.index.name!r} in {source.target.name!r}")
+
+    # Bound cached shard mappings per side. Active tensor views can outlive eviction.
+    @lru_cache(maxsize=4)
+    def payload(path: Path) -> np.memmap:
+        return np.memmap(path, mode="r", dtype=np.uint8)
+
+    def raw(name: str) -> np.ndarray:
+        path, offset = locations[name]
+        lo, hi = header[name]["data_offsets"]
+        data = payload(path)
+        if not 0 <= lo <= hi <= len(data) - offset:
+            raise ValueError(f"Invalid span for {name!r} in {path.name!r}")
+        return data[offset + lo : offset + hi]
+
+    return header, raw
+
+
 def diff_quantized_safetensors(
     target_a: str | Path,
     target_b: str | Path,
     *,
-    row_chunk: int = 2048,
+    row_chunk: int = _DIFF_ROW_CHUNK,
 ) -> dict[str, Any]:
     """Compare two MLX 4-bit safetensors checkpoints by BOTH packed codes AND decoded float32 values.
 
@@ -123,17 +192,18 @@ def diff_quantized_safetensors(
       - changed_value_same_code (same 4-bit nibble, different scale/bias!)
       - changed_code_same_value (different 4-bit nibble decoding to exact same float32 value, e.g. 0.0!)
     """
-    path_a = resolve_safetensors_paths(Path(target_a))[0]
-    path_b = resolve_safetensors_paths(Path(target_b))[0]
+    return _compare_shards(_ShardSet(Path(target_a)), _ShardSet(Path(target_b)), row_chunk)
 
-    off_a, _, _, hdr_a = read_safetensors_header(path_a)
-    off_b, _, _, hdr_b = read_safetensors_header(path_b)
 
-    if set(hdr_a.keys()) != set(hdr_b.keys()):
+def _compare_shards(
+    a: _ShardSet, b: _ShardSet, row_chunk: int = _DIFF_ROW_CHUNK, *, hashes_a: dict[Path, str] | None = None
+) -> dict[str, Any]:
+    if row_chunk < 1:
+        raise ValueError(f"row_chunk must be >= 1, got {row_chunk}")
+    hdr_a, raw_a = _index_shards(a)
+    hdr_b, raw_b = _index_shards(b)
+    if hdr_a.keys() != hdr_b.keys():
         raise ValueError("Checkpoints have different tensor name sets")
-
-    mm_a = np.memmap(path_a, mode="r", dtype=np.uint8, offset=off_a)
-    mm_b = np.memmap(path_b, mode="r", dtype=np.uint8, offset=off_b)
 
     total_matrices = 0
     total_positions = 0
@@ -153,41 +223,57 @@ def diff_quantized_safetensors(
     untouched_float_tensors = 0
     changed_float_tensors = 0
 
-    quant_prefixes: set[str] = set()
+    # Preserve the first checkpoint's file order instead of jumping between
+    # shards when layer names sort differently from the on-disk layout.
+    quant_prefixes: list[str] = []
     for name, spec in hdr_a.items():
-        if spec["dtype"] == "U32" and name.endswith(".weight"):
+        if name.endswith(".weight") and (spec["dtype"] == "U32" or hdr_b[name]["dtype"] == "U32"):
             prefix = name[: -len(".weight")]
             if (prefix + ".scales") in hdr_a and (prefix + ".biases") in hdr_a:
-                quant_prefixes.add(prefix)
+                quant_prefixes.append(prefix)
 
     quant_keys = {
         p + suf for p in quant_prefixes for suf in (".weight", ".scales", ".biases")
     }
 
-    for name in sorted(hdr_a):
+    for name in hdr_a:
         if name in quant_keys:
             continue
-        la, ra = hdr_a[name]["data_offsets"]
-        lb, rb = hdr_b[name]["data_offsets"]
-        if np.array_equal(mm_a[la:ra], mm_b[lb:rb]):
+        if (
+            hdr_a[name]["dtype"] == hdr_b[name]["dtype"]
+            and hdr_a[name]["shape"] == hdr_b[name]["shape"]
+            and np.array_equal(raw_a(name), raw_b(name))
+        ):
             untouched_float_tensors += 1
         else:
             changed_float_tensors += 1
 
     shifts = (np.arange(8, dtype=np.uint32) * np.uint32(4))[None, None, :]
 
-    for prefix in sorted(quant_prefixes):
+    for prefix in quant_prefixes:
         w_name = prefix + ".weight"
         s_name = prefix + ".scales"
         b_name = prefix + ".biases"
 
+        if hdr_a[w_name]["dtype"] != "U32" or hdr_b[w_name]["dtype"] != "U32":
+            raise ValueError(f"Dtype mismatch on {w_name!r}: {hdr_a[w_name]['dtype']} vs {hdr_b[w_name]['dtype']}")
         if hdr_a[w_name]["shape"] != hdr_b[w_name]["shape"]:
-            raise ValueError(f"Shape mismatch on {w_name}")
+            raise ValueError(f"Shape mismatch on {w_name!r}")
         if hdr_a[s_name]["shape"] != hdr_b[s_name]["shape"]:
-            raise ValueError(f"Shape mismatch on {s_name}")
+            raise ValueError(f"Shape mismatch on {s_name!r}")
+        if hdr_a[b_name]["shape"] != hdr_b[b_name]["shape"]:
+            raise ValueError(f"Shape mismatch on {b_name!r}")
+        if hdr_a[b_name]["shape"] != hdr_a[s_name]["shape"]:
+            raise ValueError(f"Shape mismatch between {s_name!r} and {b_name!r}")
 
-        rows, packed_cols = hdr_a[w_name]["shape"]
-        _, n_groups = hdr_a[s_name]["shape"]
+        w_shape = hdr_a[w_name]["shape"]
+        s_shape = hdr_a[s_name]["shape"]
+        if len(w_shape) != 2 or len(s_shape) != 2:
+            raise ValueError(f"Expected 2D quantized tensors for {prefix!r}")
+        rows, packed_cols = w_shape
+        s_rows, n_groups = s_shape
+        if rows < 0 or packed_cols <= 0 or s_rows != rows or n_groups <= 0 or packed_cols % n_groups != 0:
+            raise ValueError(f"Invalid quantized group geometry for {prefix!r}: weight={w_shape}, scales={s_shape}")
         words_per_group = packed_cols // n_groups
         group_size = words_per_group * 8
 
@@ -195,24 +281,17 @@ def diff_quantized_safetensors(
         total_groups += rows * n_groups
         total_positions += rows * n_groups * group_size
 
-        wla, wra = hdr_a[w_name]["data_offsets"]
-        wlb, wrb = hdr_b[w_name]["data_offsets"]
-        sla, sra = hdr_a[s_name]["data_offsets"]
-        slb, srb = hdr_b[s_name]["data_offsets"]
-        bla, bra = hdr_a[b_name]["data_offsets"]
-        blb, brb = hdr_b[b_name]["data_offsets"]
-
         sa_dt = hdr_a[s_name]["dtype"]
         sb_dt = hdr_b[s_name]["dtype"]
         ba_dt = hdr_a[b_name]["dtype"]
         bb_dt = hdr_b[b_name]["dtype"]
 
-        wa_all = mm_a[wla:wra].view("<u4").reshape(rows, packed_cols)
-        wb_all = mm_b[wlb:wrb].view("<u4").reshape(rows, packed_cols)
-        sa_all = _raw_float_view_2d(mm_a[sla:sra], sa_dt, rows, n_groups)
-        sb_all = _raw_float_view_2d(mm_b[slb:srb], sb_dt, rows, n_groups)
-        ba_all = _raw_float_view_2d(mm_a[bla:bra], ba_dt, rows, n_groups)
-        bb_all = _raw_float_view_2d(mm_b[blb:brb], bb_dt, rows, n_groups)
+        wa_all = raw_a(w_name).view("<u4").reshape(rows, packed_cols)
+        wb_all = raw_b(w_name).view("<u4").reshape(rows, packed_cols)
+        sa_all = _raw_float_view_2d(raw_a(s_name), sa_dt, rows, n_groups)
+        sb_all = _raw_float_view_2d(raw_b(s_name), sb_dt, rows, n_groups)
+        ba_all = _raw_float_view_2d(raw_a(b_name), ba_dt, rows, n_groups)
+        bb_all = _raw_float_view_2d(raw_b(b_name), bb_dt, rows, n_groups)
 
         if (
             sa_dt == sb_dt
@@ -276,13 +355,23 @@ def diff_quantized_safetensors(
             b_only_zero += int(np.count_nonzero((~za) & zb))
             both_zero += int(np.count_nonzero(za & zb))
 
+    # Legacy path and hash fields refer to the first file only.
+    provenance: dict[str, Any] = {}
+    for side, paths in (("a", a.paths), ("b", b.paths)):
+        records = []
+        for path in paths:
+            cached = hashes_a.get(path) if side == "a" and hashes_a else None
+            records.append({"path": str(path), "file_sha256": cached or sha256_file(path)})
+        provenance[f"path_{side}"] = records[0]["path"]
+        provenance[f"sha256_{side}"] = records[0]["file_sha256"]
+        provenance[f"shards_{side}"] = records
+
+    a.check()
+    b.check()
     return {
         "gate": "fingerprint_diff",
         "status": "PASS",
-        "path_a": str(path_a),
-        "path_b": str(path_b),
-        "sha256_a": sha256_file(path_a),
-        "sha256_b": sha256_file(path_b),
+        **provenance,
         "summary": {
             "matrices": total_matrices,
             "changed_matrices": changed_matrices,
@@ -313,7 +402,8 @@ def audit_fingerprint(
 ) -> dict[str, Any]:
     """Generate reproducibility receipt, optional MLX tie-break probe, and optional decoded-weight diff."""
     target_path = Path(target)
-    shards = resolve_safetensors_paths(target_path)
+    source = _ShardSet(target_path) if compare_to is not None else None
+    shards = source.paths if source else resolve_safetensors_paths(target_path)
     shard_receipts = []
     for s in shards:
         _, raw_hdr, meta, hdr = read_safetensors_header(s)
@@ -352,8 +442,12 @@ def audit_fingerprint(
             )
 
     diff_report: dict[str, Any] | None = None
-    if compare_to is not None:
-        diff_report = diff_quantized_safetensors(target_path, compare_to)
+    if source is not None and compare_to is not None:
+        diff_report = _compare_shards(
+            source,
+            _ShardSet(Path(compare_to)),
+            hashes_a={p: receipt["file_sha256"] for p, receipt in zip(shards, shard_receipts)},
+        )
         if diff_report["summary"]["changed_value_same_code"] > 0:
             reasons.append(
                 f"diff found {diff_report['summary']['changed_value_same_code']:,} weight(s) "

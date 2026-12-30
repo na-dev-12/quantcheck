@@ -72,3 +72,226 @@ jobs:
           cd /tmp
           /tmp/qc-wheel-test/bin/quantcheck --version
           /tmp/qc-wheel-test/bin/pytest -v "$GITHUB_WORKSPACE/tests"
+
+  test-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create safetensors, GGUF, and multi-shard comparison fixtures
+        run: |
+          python3 - <<'PY'
+          import json, os, struct
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "qc-fixtures"
+          root.mkdir(parents=True, exist_ok=True)
+
+          def write_st(path: Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
+              header: dict[str, object] = {"__metadata__": {"format": "mlx"}}
+              payload = bytearray()
+              for name, (dtype, shape, raw) in tensors.items():
+                  lo = len(payload)
+                  payload.extend(raw)
+                  header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [lo, len(payload)]}
+              hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+              with path.open("wb") as f:
+                  f.write(struct.pack("<Q", len(hb)))
+                  f.write(hb)
+                  f.write(payload)
+
+          def bf16_bytes(val: float) -> bytes:
+              u32 = struct.unpack("<I", struct.pack("<f", val))[0]
+              return struct.pack("<H", (u32 >> 16) & 0xFFFF)
+
+          def pack_64_nibbles(codes: list[int]) -> bytes:
+              words = []
+              for w_i in range(8):
+                  word = 0
+                  for j in range(8):
+                      word |= (codes[w_i * 8 + j] & 0xF) << (4 * j)
+                  words.append(word)
+              return struct.pack("<8I", *words)
+
+          # 1. Clean safetensors + metacharacter & leading-dash filename safety fixtures (no '/' in filename)
+          clean_tensors = {"norm.weight": ("F32", [4], struct.pack("<4f", 1.0, 2.0, -3.0, 0.5))}
+          write_st(root / "clean.safetensors", clean_tensors)
+          write_st(root / "safe ; $(touch qc_pwned_marker) file.safetensors", clean_tensors)
+          write_st(Path("-leading-dash-fixture.safetensors"), clean_tensors)
+
+          # 2. Planted-NaN safetensors fixture
+          nan_tensors = {"bad.scales": ("F32", [2], struct.pack("<2f", 1.0, float("nan")))}
+          write_st(root / "nan.safetensors", nan_tensors)
+
+          # 3. Clean & planted-NaN GGUF v3 IQ1_M fixtures (56-byte block, split FP16 scale)
+          def write_iq1m_gguf(path: Path, scale_u16: int) -> None:
+              buf = bytearray()
+              buf.extend(b"GGUF")
+              buf.extend(struct.pack("<IQQ", 3, 1, 0))  # version=3, n_tensors=1, n_kv=0
+              tname = b"blk.0.attn_k.weight"
+              buf.extend(struct.pack("<Q", len(tname)) + tname)
+              buf.extend(struct.pack("<I", 1))          # n_dims=1
+              buf.extend(struct.pack("<Q", 256))        # ne[0]=256 (1 IQ1_M super-block)
+              buf.extend(struct.pack("<I", 29))         # GGML_TYPE_IQ1_M = 29
+              buf.extend(struct.pack("<Q", 0))          # offset=0
+              pad = (32 - (len(buf) % 32)) % 32
+              buf.extend(b"\x00" * pad)
+              block = bytearray(56)
+              for idx in range(4):
+                  nibble = (scale_u16 >> (4 * idx)) & 0xF
+                  word = (nibble << 12) | 0x0123
+                  struct.pack_into("<H", block, 48 + 2 * idx, word)
+              buf.extend(block)
+              path.write_bytes(buf)
+
+          write_iq1m_gguf(root / "clean.gguf", 0x3C00)   # FP16 +1.0
+          write_iq1m_gguf(root / "nan.gguf", 0x7E00)     # FP16 quiet NaN
+
+          # 4. Multi-shard comparison pair (single shard vs 2 shards with scale edit in shard 2)
+          codes = pack_64_nibbles(list(range(8)) * 8)
+          def matrix(name: str, scale: float) -> dict[str, tuple[str, list[int], bytes]]:
+              return {
+                  f"{name}.weight": ("U32", [1, 8], codes),
+                  f"{name}.scales": ("BF16", [1, 1], bf16_bytes(scale)),
+                  f"{name}.biases": ("BF16", [1, 1], bf16_bytes(0.0)),
+              }
+
+          dir_a = root / "cmp-a"
+          dir_b = root / "cmp-b"
+          dir_a.mkdir(exist_ok=True)
+          dir_b.mkdir(exist_ok=True)
+          write_st(dir_a / "0.safetensors", matrix("x", 1.0) | matrix("y", 1.0))
+          write_st(dir_b / "0.safetensors", matrix("x", 1.0))
+          write_st(dir_b / "1.safetensors", matrix("y", 2.0))
+          PY
+
+      - name: Action on clean GGUF IQ1_M with setup-python=false (raw runner Python, expect PASS, exit 0)
+        id: clean_gguf
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/clean.gguf
+          strict: "true"
+          setup-python: "false"
+
+      - name: Action on clean safetensors with setup-python=true (expect PASS, exit 0)
+        id: clean_st
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/clean.safetensors
+          strict: "true"
+          json-out: ${{ runner.temp }}/qc-custom-clean.json
+
+      - name: Action on planted-NaN safetensors (expect FAIL, exit 2)
+        id: nan_st
+        continue-on-error: true
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/nan.safetensors
+          strict: "true"
+
+      - name: Action on planted-NaN GGUF IQ1_M (expect FAIL, exit 2)
+        id: nan_gguf
+        continue-on-error: true
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/nan.gguf
+          strict: "true"
+
+      - name: Action gate --offline --compare on resharded pair (expect PASS_PARTIAL + 56 same-code changes)
+        id: gate_cmp
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/cmp-a
+          command: gate
+          compare: ${{ runner.temp }}/qc-fixtures/cmp-b
+          offline: "true"
+          json-out: ${{ runner.temp }}/qc-gate-cmp.json
+          md-out: ${{ runner.temp }}/qc-gate-cmp.md
+
+      - name: Action fingerprint --compare on resharded pair (expect PASS, exit 0)
+        id: fp_cmp
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/cmp-a
+          command: fingerprint
+          compare: ${{ runner.temp }}/qc-fixtures/cmp-b
+
+      - name: Action with relative leading-dash filename (expect PASS, exit 0)
+        id: dash_st
+        uses: ./
+        with:
+          target: -leading-dash-fixture.safetensors
+          strict: "true"
+
+      - name: Action with shell metacharacters in filename (expect PASS, no command execution)
+        id: metachar_st
+        uses: ./
+        with:
+          target: ${{ runner.temp }}/qc-fixtures/safe ; $(touch qc_pwned_marker) file.safetensors
+          strict: "true"
+
+      - name: Verify action outcomes, outputs, and receipts
+        env:
+          CLEAN_ST_STATUS: ${{ steps.clean_st.outputs.status }}
+          CLEAN_ST_RC: ${{ steps.clean_st.outputs.exit-code }}
+          CLEAN_ST_JSON: ${{ steps.clean_st.outputs.json-path }}
+          CLEAN_GGUF_STATUS: ${{ steps.clean_gguf.outputs.status }}
+          CLEAN_GGUF_RC: ${{ steps.clean_gguf.outputs.exit-code }}
+          NAN_ST_OUTCOME: ${{ steps.nan_st.outcome }}
+          NAN_ST_STATUS: ${{ steps.nan_st.outputs.status }}
+          NAN_ST_RC: ${{ steps.nan_st.outputs.exit-code }}
+          NAN_ST_JSON: ${{ steps.nan_st.outputs.json-path }}
+          NAN_GGUF_OUTCOME: ${{ steps.nan_gguf.outcome }}
+          NAN_GGUF_STATUS: ${{ steps.nan_gguf.outputs.status }}
+          NAN_GGUF_RC: ${{ steps.nan_gguf.outputs.exit-code }}
+          GATE_CMP_STATUS: ${{ steps.gate_cmp.outputs.status }}
+          GATE_CMP_RC: ${{ steps.gate_cmp.outputs.exit-code }}
+          GATE_CMP_JSON: ${{ steps.gate_cmp.outputs.json-path }}
+          GATE_CMP_MD: ${{ steps.gate_cmp.outputs.md-path }}
+          FP_CMP_STATUS: ${{ steps.fp_cmp.outputs.status }}
+          FP_CMP_RC: ${{ steps.fp_cmp.outputs.exit-code }}
+          DASH_STATUS: ${{ steps.dash_st.outputs.status }}
+          DASH_RC: ${{ steps.dash_st.outputs.exit-code }}
+          META_STATUS: ${{ steps.metachar_st.outputs.status }}
+          META_RC: ${{ steps.metachar_st.outputs.exit-code }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          assert os.environ["CLEAN_ST_STATUS"] == "PASS"
+          assert os.environ["CLEAN_ST_RC"] == "0"
+          assert os.environ["CLEAN_ST_JSON"].endswith("qc-custom-clean.json")
+          assert json.loads(Path(os.environ["CLEAN_ST_JSON"]).read_text())["status"] == "PASS"
+
+          assert os.environ["CLEAN_GGUF_STATUS"] == "PASS"
+          assert os.environ["CLEAN_GGUF_RC"] == "0"
+
+          assert os.environ["NAN_ST_OUTCOME"] == "failure"
+          assert os.environ["NAN_ST_STATUS"] == "FAIL"
+          assert os.environ["NAN_ST_RC"] == "2"
+          nan_receipt = json.loads(Path(os.environ["NAN_ST_JSON"]).read_text())
+          assert nan_receipt["summary"]["nonfinite_total"] == 1
+
+          assert os.environ["NAN_GGUF_OUTCOME"] == "failure"
+          assert os.environ["NAN_GGUF_STATUS"] == "FAIL"
+          assert os.environ["NAN_GGUF_RC"] == "2"
+
+          assert os.environ["GATE_CMP_STATUS"] == "PASS_PARTIAL"
+          assert os.environ["GATE_CMP_RC"] == "0"
+          assert os.environ["GATE_CMP_JSON"].endswith("qc-gate-cmp.json")
+          assert os.environ["GATE_CMP_MD"].endswith("qc-gate-cmp.md")
+          md = Path(os.environ["GATE_CMP_MD"]).read_text()
+          assert "changed codes=0, changed values=56 (same code=56)" in md
+
+          assert os.environ["FP_CMP_STATUS"] == "PASS"
+          assert os.environ["FP_CMP_RC"] == "0"
+
+          assert os.environ["DASH_STATUS"] == "PASS"
+          assert os.environ["DASH_RC"] == "0"
+
+          assert os.environ["META_STATUS"] == "PASS"
+          assert os.environ["META_RC"] == "0"
+          assert not Path("qc_pwned_marker").exists()
+          print("All 8 GitHub Action end-to-end assertions passed.")
+          PY

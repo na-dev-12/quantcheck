@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import platform
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -279,6 +280,11 @@ def run_release_gate(
             except Exception as exc:
                 runtime_diagnostics["fingerprint"] = _error_payload("fingerprint", exc, kind="runtime_diagnostic")
             runtime_diagnostics["fingerprint"]["elapsed_sec"] = round(time.perf_counter() - t_g, 3)
+        elif compare_weights_to is not None:
+            extra_advisories.append(
+                f"fingerprint: skipped --compare for {weights_fmt or 'non-safetensors'} target "
+                "(multi-shard decoded-weight diff currently supports local safetensors checkpoints)"
+            )
 
         # Optional Deployment Check: llama.cpp VRAM Budget & Accounting Audit (kept separate from checkpoint_verdict)
         if memory_log is not None:
@@ -387,27 +393,41 @@ def run_release_gate(
     }
 
 
+_HTML_TAG_START_RE = re.compile(r"<(?=[!/a-zA-Z?])")
+
+
 def _md_escape(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
+    cleaned = str(text).replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "\u2019")
+    return _HTML_TAG_START_RE.sub("&lt;", cleaned)
+
+
+def _md_code(text: str) -> str:
+    cleaned = str(text).replace("\r", " ").replace("\n", " ").replace("`", "\u2019")
+    return _HTML_TAG_START_RE.sub("&lt;", cleaned)
+
+
+def _md_bullet(text: str) -> str:
+    cleaned = str(text).replace("\r", " ").replace("\n", " ").replace("```", "'''")
+    return _HTML_TAG_START_RE.sub("&lt;", cleaned)
 
 
 def render_markdown_scorecard(report: dict[str, Any]) -> str:
     """Render a compact Markdown scorecard with separated Artifact Gates, Deployment Checks, and Advisories."""
     target_label = Path(report["target"]).name if not str(report["target"]).startswith(("hf://", "http://", "https://")) else report["target"]
     lines = [
-        f"## quantcheck Pre-Release Gate — `{target_label}`",
+        f"## quantcheck Pre-Release Gate — `{_md_code(target_label)}`",
         "",
-        f"- **Overall Status:** `{report['overall_status']}` (`checkpoint_verdict={report['checkpoint_verdict']}`, `mode={report['mode']}`, {report['elapsed_sec']}s)",
+        f"- **Overall Status:** `{_md_code(report['overall_status'])}` (`checkpoint_verdict={_md_code(report['checkpoint_verdict'])}`, `mode={_md_code(report['mode'])}`, {report['elapsed_sec']}s)",
     ]
     if report.get("deployment_verdict") is not None:
-        lines.append(f"- **Deployment Verdict:** `{report['deployment_verdict']}`")
+        lines.append(f"- **Deployment Verdict:** `{_md_code(report['deployment_verdict'])}`")
     if report.get("ref_target"):
-        lines.append(f"- **Reference Model:** `{Path(report['ref_target']).name}`")
+        lines.append(f"- **Reference Model:** `{_md_code(Path(report['ref_target']).name)}`")
     w = report["artifact_gates"].get("weights", {})
     if w.get("shards"):
         s0 = w["shards"][0]
         lines.append(
-            f"- **Primary shard:** `{s0['file']}` ({s0['file_bytes']:,} bytes, SHA-256 `{s0['file_sha256'][:16]}...`)"
+            f"- **Primary shard:** `{_md_code(s0['file'])}` ({s0['file_bytes']:,} bytes, SHA-256 `{_md_code(s0['file_sha256'][:16])}...`)"
         )
 
     lines += [
@@ -525,6 +545,14 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
                     if probe
                     else f"{len(g.get('shards', []))} shard(s) hashed"
                 )
+                if g.get("diff"):
+                    diff = g["diff"]["summary"]
+                    meas += (
+                        f", quantized positions={diff['positions']:,}, changed codes={diff['changed_codes']:,}, "
+                        f"changed values={diff['changed_decoded_f32']:,} "
+                        f"(same code={diff['changed_value_same_code']:,}), "
+                        f"other tensors changed bytewise={diff['changed_float_tensors']:,}"
+                    )
             else:
                 meas = ""
             lines.append(f"| `{name}` | `{g['status']}` | {_md_escape(meas)} | {g.get('elapsed_sec', 0):.2f}s |")
@@ -532,17 +560,17 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
     if report["blocking_failures"]:
         lines += ["", "### Blocking Failures"]
         for b in report["blocking_failures"]:
-            lines.append(f"- {b}")
+            lines.append(f"- {_md_bullet(b)}")
     if report.get("deployment_failures"):
         lines += ["", "### Deployment Failures"]
         for d in report["deployment_failures"]:
-            lines.append(f"- {d}")
+            lines.append(f"- {_md_bullet(d)}")
     if report["warnings"]:
         lines += ["", "### Artifact Warnings"]
         for w_msg in report["warnings"]:
-            lines.append(f"- {w_msg}")
+            lines.append(f"- {_md_bullet(w_msg)}")
     if report["runtime_advisories"]:
         lines += ["", "### Runtime Advisories"]
         for a_msg in report["runtime_advisories"]:
-            lines.append(f"- {a_msg}")
+            lines.append(f"- {_md_bullet(a_msg)}")
     return "\n".join(lines) + "\n"

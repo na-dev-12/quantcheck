@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from quantcheck.cli import main
 from quantcheck.fingerprint import diff_quantized_safetensors, run_affine_tiebreak_probe_mlx
 
 
@@ -127,3 +129,202 @@ def test_mlx_affine_tiebreak_probe_reproduces_cpu_vs_metal() -> None:
         assert out["streams"]["gpu"]["code_col3"] == 9
         assert out["streams"]["gpu"]["output_col2"] == 42.5
         assert out["streams"]["gpu"]["output_col3"] == 0.0
+
+
+def _matrix(name: str, scale: float, rows: int = 1) -> dict[str, tuple[str, list[int], bytes]]:
+    return {
+        name + ".weight": ("U32", [rows, 8], _pack_64_nibbles(list(range(8)) * 8).tobytes() * rows),
+        name + ".scales": ("BF16", [rows, 1], _bf16(scale).tobytes() * rows),
+        name + ".biases": ("BF16", [rows, 1], _bf16(0).tobytes() * rows),
+    }
+
+
+def _parts(folder: Path, layout: str, scale: float) -> None:
+    folder.mkdir()
+    x, y = _matrix("x", 1), _matrix("y", scale)
+    if layout == "one":
+        parts = [x | y]
+    elif layout == "split":
+        parts = [x, y]
+    elif layout == "reverse":
+        parts = [y, x]
+    else:
+        parts = [{k: v for k, v in (x | y).items() if k.endswith(s)} for s in (".biases", ".weight", ".scales")]
+    for number, part in enumerate(parts):
+        _write_st(folder / f"{number}.safetensors", part)
+
+
+@pytest.mark.parametrize("left", ["one", "split", "reverse", "components"])
+@pytest.mark.parametrize("right", ["one", "split", "reverse", "components"])
+def test_compare_shard_layouts(tmp_path: Path, left: str, right: str) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    _parts(a, left, 1)
+    _parts(b, right, 2)
+    result = diff_quantized_safetensors(a, b)
+    summary = result["summary"]
+    assert (summary["matrices"], summary["positions"]) == (2, 128)
+    assert (summary["changed_codes"], summary["changed_value_same_code"]) == (0, 56)
+    for side, folder in (("a", a), ("b", b)):
+        records = [
+            {"path": str(p), "file_sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+            for p in sorted(folder.glob("*.safetensors"))
+        ]
+        assert result["path_" + side] == records[0]["path"]
+        assert result["sha256_" + side] == records[0]["file_sha256"]
+        assert result["shards_" + side] == records
+
+
+def test_gate_reports_code_and_float_changes_past_first_chunk(tmp_path: Path) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        folder.mkdir()
+        _write_st(folder / "first.safetensors", _matrix("x", 1))
+        data = _matrix("y", 1, rows=2049)
+        if folder == b:
+            dtype, shape, raw = data["y.weight"]
+            data["y.weight"] = (dtype, shape, raw[:-1] + bytes([raw[-1] ^ 1]))
+        data["norm"] = ("F32", [1], struct.pack("<f", 1 if folder == a else 2))
+        _write_st(folder / "second.safetensors", data)
+    receipt, card = tmp_path / "report.json", tmp_path / "score.md"
+    assert main([
+        "gate", str(a), "--offline", "--compare", str(b),
+        "--json-out", str(receipt), "--md-out", str(card),
+    ]) == 0
+    report = json.loads(receipt.read_text())
+    summary = report["runtime_diagnostics"]["fingerprint"]["diff"]["summary"]
+    assert summary["changed_codes"] == summary["changed_decoded_f32"] == 1
+    assert summary["changed_value_same_code"] == 0
+    assert summary["changed_float_tensors"] == 1
+    assert "changed codes=1, changed values=1 (same code=0), other tensors changed bytewise=1" in card.read_text()
+
+
+def test_diff_rejects_ambiguous_and_incomplete_shards(tmp_path: Path) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    _parts(a, "split", 1)
+    _parts(b, "one", 1)
+    last = a / "1.safetensors"
+    _write_st(last, _matrix("x", 1))
+    for left, right in ((a, b), (b, a)):
+        with pytest.raises(ValueError, match="Duplicate tensor"):
+            diff_quantized_safetensors(left, right)
+    _write_st(last, _matrix("z", 1))
+    with pytest.raises(ValueError, match="different tensor name sets"):
+        diff_quantized_safetensors(a, b)
+    _write_st(last, _matrix("y", 1))
+    last.write_bytes(last.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="Invalid span"):
+        diff_quantized_safetensors(a, b)
+
+
+def test_diff_bounds_cached_mappings_and_reuses_each_shard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+    import weakref
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        folder.mkdir()
+        for i in range(12):
+            _write_st(folder / f"{i:02}.safetensors", _matrix(f"m{i}", 1))
+    mapped = []
+    original = np.memmap
+
+    def track(*args, **kwargs):
+        if len(mapped) == 22:
+            gc.collect()
+            assert sum(ref() is not None for ref in mapped) <= 8  # four per side on this layout
+        view = original(*args, **kwargs)
+        mapped.append(weakref.ref(view))
+        return view
+
+    monkeypatch.setattr(np, "memmap", track)
+    result = diff_quantized_safetensors(a, b)
+    assert result["summary"]["matrices"] == 12
+    # One mapping per file serves the codes, scales and biases together.
+    assert len(mapped) == 24
+    gc.collect()
+    assert all(ref() is None for ref in mapped)
+
+
+def test_diff_detects_nonquant_dtype_or_shape_change_and_invalid_quant_geometry(tmp_path: Path) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _write_st(a / "0.safetensors", {"norm": ("F32", [1], b"\x00\x00\x00\x00")})
+    _write_st(b / "0.safetensors", {"norm": ("F16", [2], b"\x00\x00\x00\x00")})
+    res = diff_quantized_safetensors(a, b)
+    assert res["summary"]["untouched_float_tensors"] == 0
+    assert res["summary"]["changed_float_tensors"] == 1
+
+    # Mismatched weight dtype raises symmetrically regardless of argument order.
+    _write_st(a / "0.safetensors", _matrix("x", 1))
+    bad = _matrix("x", 1)
+    bad["x.weight"] = ("F32", [1, 8], bad["x.weight"][2])
+    _write_st(b / "0.safetensors", bad)
+    with pytest.raises(ValueError, match="Dtype mismatch"):
+        diff_quantized_safetensors(a, b)
+    with pytest.raises(ValueError, match="Dtype mismatch"):
+        diff_quantized_safetensors(b, a)
+
+    # Mismatched bias shape on side B raises cleanly.
+    bad_bias = _matrix("x", 1)
+    bad_bias["x.biases"] = ("BF16", [1, 2], _bf16(0).tobytes() * 2)
+    _write_st(b / "0.safetensors", bad_bias)
+    with pytest.raises(ValueError, match="Shape mismatch on 'x.biases'"):
+        diff_quantized_safetensors(a, b)
+
+    # Negative packed_cols (e.g. -1 % 1 == 0) must be rejected cleanly.
+    bad_geom = {
+        "x.weight": ("U32", [1, -1], b""),
+        "x.scales": ("BF16", [1, 1], _bf16(1).tobytes()),
+        "x.biases": ("BF16", [1, 1], _bf16(0).tobytes()),
+    }
+    _write_st(a / "0.safetensors", bad_geom)
+    _write_st(b / "0.safetensors", bad_geom)
+    with pytest.raises(ValueError, match="Invalid quantized group geometry"):
+        diff_quantized_safetensors(a, b)
+
+
+def test_diff_checks_existing_index_even_if_both_sides_lost_the_same_shard(tmp_path: Path) -> None:
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder in (a, b):
+        _parts(folder, "split", 1)
+        owners = {k: f"{i}.safetensors" for i, name in enumerate(("x", "y")) for k in _matrix(name, 1)}
+        (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": owners}))
+    assert diff_quantized_safetensors(a, b)["summary"]["matrices"] == 2
+    for folder in (a, b):
+        (folder / "1.safetensors").unlink()
+    with pytest.raises(ValueError, match="Tensor ownership"):
+        diff_quantized_safetensors(a, b)
+    # Malformed index JSON fails cleanly with ValueError.
+    (a / "model.safetensors.index.json").write_text("{not valid json")
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        diff_quantized_safetensors(a, b)
+
+
+def test_reject_replaced_shard_and_read_fresh_bytes_on_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import quantcheck.fingerprint as fp
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    _parts(a, "split", 1)
+    _parts(b, "split", 1)
+    victim = a / "1.safetensors"
+    replacement = tmp_path / "replacement"
+    _write_st(replacement, _matrix("y", 2))
+    old = victim.stat()
+    assert replacement.stat().st_size == old.st_size
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    original = fp.sha256_file
+
+    def replace_after_hash(path: Path) -> str:
+        digest = original(path)
+        if path == victim and replacement.exists():
+            replacement.replace(victim)
+        return digest
+
+    monkeypatch.setattr(fp, "sha256_file", replace_after_hash)
+    with pytest.raises(ValueError, match="changed during comparison"):
+        fp.audit_fingerprint(a, compare_to=b)
+    result = fp.audit_fingerprint(a, compare_to=b)
+    assert result["diff"]["summary"]["changed_value_same_code"] == 56
+    assert result["diff"]["shards_a"][1]["file_sha256"] == original(victim)

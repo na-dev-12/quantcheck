@@ -376,3 +376,60 @@ def test_cli_gate_on_remote_preserves_pass_partial_and_skips_local_mlx(tmp_path:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_render_markdown_scorecard_sanitizes_newlines_backticks_and_html_tags() -> None:
+    from quantcheck.gate import render_markdown_scorecard
+
+    report = {
+        "target": "bad`name\n## injected",
+        "ref_target": "ref`dir\r\n<!-- hidden -->",
+        "overall_status": "FAIL",
+        "checkpoint_verdict": "FAIL",
+        "deployment_verdict": None,
+        "mode": "fast",
+        "elapsed_sec": 0.12,
+        "coverage": {"weights": {"state": "executed", "status": "FAIL"}},
+        "artifact_gates": {
+            "weights": {
+                "status": "ERROR",
+                "error": "ValueError: bad | `tensor`\n<!-- comment -->",
+                "shards": [{"file": "shard`0\n.safetensors", "file_bytes": 16, "file_sha256": "a" * 64}],
+                "elapsed_sec": 0.05,
+            },
+            "kl": {
+                "status": "PASS",
+                "summary": {
+                    "mean_forward_kl_nats": 0.1,
+                    "mean_kl_ci95": None,
+                    "p95_forward_kl_nats": 0.2,
+                    "top1_agreement_count": 4,
+                    "positions": 4,
+                    "top1_agreement_rate": 1.0,
+                },
+                "elapsed_sec": 0.02,
+            },
+        },
+        "deployment_checks": {},
+        "runtime_diagnostics": {},
+        "blocking_failures": ["weights: line1\n## Heading\n<!-- comment --><script>x</script>"],
+        "deployment_failures": [],
+        "warnings": ["chat: ```fenced```\nsecond line"],
+        "runtime_advisories": ["fingerprint: <img src=x>\r\nnext"],
+    }
+    md = render_markdown_scorecard(report)
+    _assert_valid_markdown_tables(md)
+    # Preserves numeric comparisons like '<2 clusters' while neutralizing HTML/comments/headings/backticks.
+    assert "CI unavailable: <2 clusters" in md
+    assert "\n## injected" not in md
+    assert "\n## Heading" not in md
+    assert "<!--" not in md
+    assert "<script>" not in md
+    assert "<img " not in md
+    assert "```" not in md
+    assert "&lt;!--" in md
+    assert "&lt;script>" in md
+    assert "&lt;img " in md
+    # Heading and primary shard code spans must not break on backticks or newlines.
+    assert "## quantcheck Pre-Release Gate — `bad\u2019name ## injected`" in md
+    assert "Primary shard:** `shard\u20190 .safetensors`" in md

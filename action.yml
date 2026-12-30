@@ -1,0 +1,373 @@
+name: "quantcheck"
+description: "Pre-release integrity gate for quantized LLMs (safetensors, GGUF v2/v3, and single-file hf:// Range scans)."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Checkpoint directory, .safetensors file, .gguf file, or single-file hf://org/repo[/file][@rev] URI."
+    required: true
+  command:
+    description: "Subcommand to run: weights (default), gate, or fingerprint."
+    required: false
+    default: "weights"
+  strict:
+    description: "Treat WARN and PASS_PARTIAL as failures (exit 2) in addition to FAIL/ERROR/UNSUPPORTED."
+    required: false
+    default: "false"
+  fail-on-zero-scales:
+    description: "(weights only) Fail instead of warn on exact-zero scales."
+    required: false
+    default: "false"
+  offline:
+    description: "(gate only) Disable live MLX inference and refuse remote network I/O."
+    required: false
+    default: "true"
+  compare:
+    description: "(gate or fingerprint) Optional baseline checkpoint path for multi-shard decoded-weight diff."
+    required: false
+    default: ""
+  json-out:
+    description: "Optional path to write the JSON receipt. Defaults to a file in RUNNER_TEMP."
+    required: false
+    default: ""
+  md-out:
+    description: "(gate only) Optional path to write the Markdown scorecard. Defaults to a file in RUNNER_TEMP."
+    required: false
+    default: ""
+  step-summary:
+    description: "Append a Markdown scorecard or scan summary to GITHUB_STEP_SUMMARY."
+    required: false
+    default: "true"
+  hf-token:
+    description: "Optional Hugging Face token for gated hf:// scans (passed via HF_TOKEN env var, never on the CLI)."
+    required: false
+    default: ""
+  setup-python:
+    description: "Set up Python via actions/setup-python. Set to 'false' to use an existing Python 3.10+ on PATH."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version for actions/setup-python when setup-python is 'true'."
+    required: false
+    default: "3.12"
+
+outputs:
+  status:
+    description: "Gate verdict (PASS, PASS_PARTIAL, WARN, FAIL, ERROR, or UNSUPPORTED)."
+    value: ${{ steps.run.outputs.status }}
+  exit-code:
+    description: "CLI exit code (0 on PASS/WARN/PASS_PARTIAL without strict; non-zero on failure, typically 2)."
+    value: ${{ steps.run.outputs.exit-code }}
+  json-path:
+    description: "Path to the JSON receipt produced by this run (empty if no receipt was written)."
+    value: ${{ steps.run.outputs.json-path }}
+  md-path:
+    description: "Path to the Markdown scorecard produced by gate runs (empty otherwise)."
+    value: ${{ steps.run.outputs.md-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      if: inputs.setup-python == 'true'
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run quantcheck
+      id: run
+      shell: bash
+      env:
+        QC_TARGET: ${{ inputs.target }}
+        QC_COMMAND: ${{ inputs.command }}
+        QC_STRICT: ${{ inputs.strict }}
+        QC_FAIL_ON_ZERO_SCALES: ${{ inputs.fail-on-zero-scales }}
+        QC_OFFLINE: ${{ inputs.offline }}
+        QC_COMPARE: ${{ inputs.compare }}
+        QC_JSON_OUT: ${{ inputs.json-out }}
+        QC_MD_OUT: ${{ inputs.md-out }}
+        QC_STEP_SUMMARY: ${{ inputs.step-summary }}
+        QC_SETUP_PYTHON: ${{ inputs.setup-python }}
+        QC_HF_TOKEN: ${{ inputs.hf-token }}
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+      run: |
+        set -euo pipefail
+
+        die() {
+          printf 'quantcheck-action: error: %s\n' "$1" >&2
+          exit 2
+        }
+
+        require_bool() {
+          case "$2" in
+            true|false) ;;
+            *) die "input '$1' must be 'true' or 'false', got '$2'" ;;
+          esac
+        }
+
+        reject_newlines() {
+          case "$2" in
+            *$'\n'*|*$'\r'*) die "input '$1' must not contain newline characters" ;;
+          esac
+        }
+
+        require_bool "strict" "${QC_STRICT}"
+        require_bool "fail-on-zero-scales" "${QC_FAIL_ON_ZERO_SCALES}"
+        require_bool "offline" "${QC_OFFLINE}"
+        require_bool "step-summary" "${QC_STEP_SUMMARY}"
+        require_bool "setup-python" "${QC_SETUP_PYTHON}"
+
+        reject_newlines "target" "${QC_TARGET}"
+        reject_newlines "compare" "${QC_COMPARE}"
+        reject_newlines "json-out" "${QC_JSON_OUT}"
+        reject_newlines "md-out" "${QC_MD_OUT}"
+        reject_newlines "hf-token" "${QC_HF_TOKEN}"
+
+        if [ -z "${QC_TARGET}" ]; then
+          die "input 'target' must not be empty"
+        fi
+
+        case "${QC_COMMAND}" in
+          weights|gate|fingerprint) ;;
+          *) die "input 'command' must be one of 'weights', 'gate', or 'fingerprint', got '${QC_COMMAND}'" ;;
+        esac
+
+        if [ "${QC_FAIL_ON_ZERO_SCALES}" = "true" ] && [ "${QC_COMMAND}" != "weights" ]; then
+          die "input 'fail-on-zero-scales' is only supported with command='weights'"
+        fi
+        if [ -n "${QC_COMPARE}" ] && [ "${QC_COMMAND}" != "gate" ] && [ "${QC_COMMAND}" != "fingerprint" ]; then
+          die "input 'compare' is only supported with command='gate' or command='fingerprint'"
+        fi
+        if [ -n "${QC_MD_OUT}" ] && [ "${QC_COMMAND}" != "gate" ]; then
+          die "input 'md-out' is only supported with command='gate'"
+        fi
+        if [ "${QC_OFFLINE}" = "false" ] && [ "${QC_COMMAND}" != "gate" ]; then
+          die "input 'offline=false' is only supported with command='gate'"
+        fi
+
+        if [ -z "${GITHUB_ACTION_PATH:-}" ] || [ ! -d "${GITHUB_ACTION_PATH}" ]; then
+          die "GITHUB_ACTION_PATH does not point to a valid quantcheck checkout"
+        fi
+        action_dir="$(cd -- "${GITHUB_ACTION_PATH}" && pwd -P)"
+        if [ ! -f "${action_dir}/pyproject.toml" ]; then
+          die "GITHUB_ACTION_PATH does not contain pyproject.toml"
+        fi
+
+        if ! command -v python3 >/dev/null 2>&1; then
+          die "python3 not found on PATH (enable setup-python or install Python 3.10+)"
+        fi
+        if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+          die "quantcheck requires Python 3.10 or newer"
+        fi
+
+        if [ -n "${QC_JSON_OUT}" ] && [ -d "${QC_JSON_OUT}" ]; then
+          die "input 'json-out' must be a file path, not an existing directory"
+        fi
+        if [ -n "${QC_MD_OUT}" ] && [ -d "${QC_MD_OUT}" ]; then
+          die "input 'md-out' must be a file path, not an existing directory"
+        fi
+        if [ -n "${QC_JSON_OUT}" ] && [ -n "${QC_MD_OUT}" ]; then
+          if ! python3 -c '
+        import os, sys
+        from pathlib import Path
+        sys.exit(1 if Path(os.environ["QC_JSON_OUT"]).resolve() == Path(os.environ["QC_MD_OUT"]).resolve() else 0)
+        '; then
+            die "inputs 'json-out' and 'md-out' must not resolve to the same file"
+          fi
+        fi
+
+        # Clear any pre-existing output files so a failed run can never leave stale receipts behind.
+        if [ -n "${QC_JSON_OUT}" ]; then
+          rm -f -- "${QC_JSON_OUT}"
+        fi
+        if [ -n "${QC_MD_OUT}" ]; then
+          rm -f -- "${QC_MD_OUT}"
+        fi
+
+        base_tmp="${RUNNER_TEMP:-/tmp}"
+        venv_dir="$(mktemp -d "${base_tmp}/quantcheck-venv.XXXXXX")"
+        out_dir="$(mktemp -d "${base_tmp}/quantcheck-out.XXXXXX")"
+        keep_out_dir=0
+        cleanup() {
+          rm -rf -- "$venv_dir"
+          if [ "${keep_out_dir}" -eq 0 ]; then
+            rm -rf -- "$out_dir"
+          fi
+        }
+        trap cleanup EXIT
+
+        python3 -m venv "$venv_dir"
+        if ! "$venv_dir/bin/python" -c 'import pip, sys; v = tuple(int(x) for x in pip.__version__.split(".")[:2]); sys.exit(0 if v >= (24, 0) else 1)' 2>/dev/null; then
+          "$venv_dir/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir --upgrade "pip>=24"
+        fi
+        # Install strictly from normalized absolute local checkout path (never bare PyPI name).
+        "$venv_dir/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir "${action_dir}"
+
+        if [ -n "${QC_HF_TOKEN}" ]; then
+          export HF_TOKEN="${QC_HF_TOKEN}"
+        fi
+
+        run_json="${out_dir}/receipt.json"
+        run_md=""
+
+        args=("${QC_COMMAND}")
+        if [ "${QC_COMMAND}" = "weights" ]; then
+          if [ "${QC_FAIL_ON_ZERO_SCALES}" = "true" ]; then
+            args+=(--fail-on-zero-scales)
+          fi
+        elif [ "${QC_COMMAND}" = "gate" ]; then
+          run_md="${out_dir}/scorecard.md"
+          if [ "${QC_OFFLINE}" = "true" ]; then
+            args+=(--offline)
+          fi
+          if [ -n "${QC_COMPARE}" ]; then
+            args+=("--compare=${QC_COMPARE}")
+          fi
+          args+=("--md-out=${run_md}")
+        elif [ "${QC_COMMAND}" = "fingerprint" ]; then
+          if [ -n "${QC_COMPARE}" ]; then
+            args+=("--compare=${QC_COMPARE}")
+          fi
+        fi
+
+        if [ "${QC_STRICT}" = "true" ]; then
+          args+=(--strict)
+        fi
+        args+=("--json-out=${run_json}" -- "${QC_TARGET}")
+
+        set +e
+        "$venv_dir/bin/quantcheck" "${args[@]}"
+        rc=$?
+        set -e
+
+        final_json_path=""
+        if [ -f "${run_json}" ] && [ -s "${run_json}" ]; then
+          if [ -n "${QC_JSON_OUT}" ]; then
+            mkdir -p -- "$(dirname -- "${QC_JSON_OUT}")"
+            cp -- "${run_json}" "${QC_JSON_OUT}"
+            final_json_path="${QC_JSON_OUT}"
+          else
+            final_json_path="${run_json}"
+            keep_out_dir=1
+          fi
+        fi
+
+        final_md_path=""
+        if [ -n "${run_md}" ] && [ -f "${run_md}" ] && [ -s "${run_md}" ]; then
+          if [ -n "${QC_MD_OUT}" ]; then
+            mkdir -p -- "$(dirname -- "${QC_MD_OUT}")"
+            cp -- "${run_md}" "${QC_MD_OUT}"
+            final_md_path="${QC_MD_OUT}"
+          else
+            final_md_path="${run_md}"
+            keep_out_dir=1
+          fi
+        fi
+
+        status="$(
+          QC_RUN_JSON="${run_json}" "$venv_dir/bin/python" -c '
+        import json, os
+        path = os.environ["QC_RUN_JSON"]
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            val = data.get("overall_status") or data.get("status") or "ERROR"
+            clean = str(val).replace("\n", " ").replace("\r", " ").strip()
+            print(clean or "ERROR")
+        except Exception:
+            print("ERROR")
+        '
+        )"
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          {
+            printf 'status=%s\n' "${status}"
+            printf 'exit-code=%s\n' "${rc}"
+            printf 'json-path=%s\n' "${final_json_path}"
+            printf 'md-path=%s\n' "${final_md_path}"
+          } >> "${GITHUB_OUTPUT}"
+        fi
+
+        if [ "${QC_STEP_SUMMARY}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          if [ "${QC_COMMAND}" = "gate" ] && [ -n "${final_md_path}" ] && [ -f "${final_md_path}" ] && [ -s "${final_md_path}" ]; then
+            {
+              cat -- "${final_md_path}"
+              printf '\n'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            QC_RUN_JSON="${run_json}" QC_RUN_STATUS="${status}" QC_RUN_RC="${rc}" \
+              "$venv_dir/bin/python" -c '
+        import json, os, re
+
+        _HTML_TAG_START_RE = re.compile(r"<(?=[!/a-zA-Z?])")
+
+        def esc(val: object) -> str:
+            s = str(val).replace("|", "\\|").replace("\n", " ").replace("\r", " ").replace("`", "\u2019")
+            return _HTML_TAG_START_RE.sub("&lt;", s)
+
+        cmd = os.environ["QC_COMMAND"]
+        target = os.environ["QC_TARGET"]
+        status = os.environ["QC_RUN_STATUS"]
+        rc = os.environ["QC_RUN_RC"]
+        path = os.environ["QC_RUN_JSON"]
+        summary = {}
+        fmt = ""
+        diff_summary = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            summary = data.get("summary") or {}
+            fmt = data.get("format") or ""
+            if isinstance(data.get("diff"), dict):
+                diff_summary = data["diff"].get("summary")
+        except Exception:
+            data = {}
+
+        details = []
+        if fmt:
+            details.append(f"format={fmt}")
+        if cmd == "weights" and summary:
+            nf = summary.get("nonfinite_total", 0)
+            zs = summary.get("zero_scales", 0)
+            details.append(f"nonfinite={nf:,}")
+            details.append(f"zero_scales={zs:,}")
+            if "checked_quant_blocks" in summary:
+                qb = summary["checked_quant_blocks"]
+                details.append(f"quant_blocks={qb:,}")
+            elif "nonzero_constant_groups" in summary:
+                dg = summary["nonzero_constant_groups"]
+                details.append(f"nonzero_dead_groups={dg:,}")
+            if "tensor_count" in summary:
+                tc = summary["tensor_count"]
+                details.append(f"tensors={tc:,}")
+        elif cmd == "fingerprint" and data:
+            n_shards = len(data.get("shards", []))
+            details.append(f"shards={n_shards}")
+            if diff_summary:
+                pos = diff_summary.get("positions", 0)
+                cc = diff_summary.get("changed_codes", 0)
+                cv = diff_summary.get("changed_decoded_f32", 0)
+                sc = diff_summary.get("changed_value_same_code", 0)
+                oc = diff_summary.get("changed_float_tensors", 0)
+                details.append(
+                    f"positions={pos:,}, changed_codes={cc:,}, "
+                    f"changed_values={cv:,} (same_code={sc:,}), other_changed={oc:,}"
+                )
+        detail_str = ", ".join(details) if details else "see workflow logs"
+        lines = [
+            f"### quantcheck (`{esc(cmd)}`) — `{esc(status)}`",
+            "",
+            "| Target | Status | Details | Exit |",
+            "|---|---|---|---:|",
+            f"| `{esc(target)}` | `{esc(status)}` | {esc(detail_str)} | `{esc(rc)}` |",
+            "",
+        ]
+        print("\n".join(lines))
+        ' >> "${GITHUB_STEP_SUMMARY}"
+          fi
+        fi
+
+        exit "${rc}"
