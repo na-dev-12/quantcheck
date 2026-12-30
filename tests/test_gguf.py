@@ -147,3 +147,77 @@ def test_gguf_q8_k_f32_scale_and_unknown_type_warning(tmp_path: Path) -> None:
     res_unk = audit_gguf_weights(p_unk)
     assert res_unk["status"] == "WARN"
     assert res_unk["summary"]["unknown_tensor_count"] == 1
+
+
+def _iq1_m_block(bits: int) -> bytes:
+    # Nonzero low bits are local scale data. They must not leak into d.
+    words = [0x0ABC | (((bits >> shift) & 15) << 12) for shift in (0, 4, 8, 12)]
+    return bytes(range(1, 49)) + struct.pack("<4H", *words)
+
+
+def test_iq1_m_split_scale(tmp_path: Path) -> None:
+    path = tmp_path / "iq1_m.gguf"
+    name = "blk.8.attn_k.weight"
+
+    def scan(*values: int, strict_zero: bool = False) -> dict:
+        payload = b"".join(_iq1_m_block(bits) for bits in values)
+        _write_synthetic_gguf(path, [(name, [256, len(values)], 29, payload)])
+        return audit_gguf_weights(path, fail_on_zero_scales=strict_zero)
+
+    clean = scan(0x1F17, 0xBC00)
+    assert clean["status"] == "PASS"
+    assert clean["summary"]["checked_quant_blocks"] == clean["summary"]["scale_elements"] == 2
+    assert scan(0x8000)["status"] == "WARN"
+    assert scan(0x0000, strict_zero=True)["status"] == "FAIL"
+    bad = scan(0x1F17, 0x7F17, 0x7C10, 0x7C00, 0xFC00, 0x0010, 0x8000)
+    assert bad["status"] == "FAIL"
+    assert bad["nonfinite_detail"][name] == {
+        "nonfinite": 4, "nan": 2, "pos_inf": 1, "neg_inf": 1, "size": 7, "ggml_type": "IQ1_M",
+    }
+    assert bad["zero_scale_detail"][name] == {"zero": 1, "subnormal": 1, "size": 7, "ggml_type": "IQ1_M"}
+    assert bad["summary"]["subnormal_scales"] == 1
+    assert bad["summary"]["scale_elements"] == bad["summary"]["checked_quant_blocks"] == 7
+
+
+def test_iq1_m_recovers_every_fp16_pattern() -> None:
+    from quantcheck.gguf import _iq1_m_scales
+
+    bits = np.arange(65536, dtype="<u2")
+    blocks = np.random.default_rng(493).integers(0, 256, (len(bits), 56), dtype=np.uint8)
+    words = blocks.view("<u2")[:, 24:]
+    for i in range(4):
+        words[:, i] = (words[:, i] & 0x0FFF) | (((bits >> (4 * i)) & 15) << 12)
+    recovered = _iq1_m_scales(blocks)
+    assert recovered.dtype.str == "<u2"
+    np.testing.assert_array_equal(recovered, bits)
+
+
+def test_iq1_m_across_chunk_boundary(tmp_path: Path, monkeypatch) -> None:
+    from quantcheck import gguf
+
+    monkeypatch.setattr(gguf, "_BLOCK_CHUNK", 2)
+    path = tmp_path / "two_chunks.gguf"
+    # The second and third scales straddle the chunk boundary.
+    payload = b"".join(_iq1_m_block(bits) for bits in (0x3C00, 0x7C00, 0xFC00))
+    _write_synthetic_gguf(path, [("x", [256, 3], 29, payload)])
+    report = audit_gguf_weights(path)
+    assert report["status"] == "FAIL"
+    counts = report["summary"]
+    assert counts["checked_quant_blocks"] == counts["scale_elements"] == 3
+    assert counts["pos_inf_total"] == counts["neg_inf_total"] == 1
+
+
+def test_known_layout_without_a_value_check_warns(tmp_path: Path, monkeypatch) -> None:
+    from quantcheck.gguf import GGML_TYPES
+
+    monkeypatch.setitem(GGML_TYPES, 999, ("TEST_ONLY", 32, 18, ()))
+    path = tmp_path / "unscanned.gguf"
+    _write_synthetic_gguf(path, [
+        ("bf16", [1], 30, struct.pack("<H", 0x3F80)),
+        ("f64", [1], 28, struct.pack("<d", 1.0)),
+        ("x", [32], 999, bytes(18)),
+    ])
+    report = audit_gguf_weights(path)
+    assert report["status"] == "WARN"
+    assert report["summary"]["unknown_tensor_count"] == 1
+    assert report["unknown_tensors"][0]["ggml_type"] == 999

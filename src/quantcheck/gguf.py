@@ -12,6 +12,8 @@ import numpy as np
 from .weights import sha256_file
 
 GGUF_MAGIC = b"GGUF"
+_GGML_TYPE_IQ1_M = 29
+_BLOCK_CHUNK = 1_048_576
 
 # GGUF metadata value type IDs
 _GGUF_SCALAR_FMT: dict[int, str] = {
@@ -54,7 +56,7 @@ GGML_TYPES: dict[int, tuple[str, int, int, tuple[int, ...]]] = {
     22: ("IQ2_S", 256, 82, (0,)),
     23: ("IQ4_XS", 256, 136, (0,)),
     28: ("F64", 1, 8, ()),
-    29: ("IQ1_M", 256, 56, ()),
+    _GGML_TYPE_IQ1_M: ("IQ1_M", 256, 56, ()),  # FP16 scale split across four words
     30: ("BF16", 1, 2, ()),
 }
 
@@ -137,6 +139,18 @@ def parse_gguf_header(path: Path) -> tuple[int, int, dict[str, Any], list[dict[s
     return version, data_offset, metadata, tensors
 
 
+def _iq1_m_scales(blocks: np.ndarray) -> np.ndarray:
+    """Collect the top nibble of each little-endian scale word, least significant first."""
+    high = blocks[:, 49:56:2].astype(np.uint16)
+    bits = (
+        ((high[:, 0] >> 4) & 0x0F)
+        | (high[:, 1] & 0xF0)
+        | ((high[:, 2] & 0xF0) << 4)
+        | ((high[:, 3] & 0xF0) << 8)
+    )
+    return bits.astype("<u2", copy=False)
+
+
 def _scan_fp16_u16(u16: np.ndarray) -> dict[str, int]:
     exp = u16 & 0x7C00
     frac = u16 & 0x03FF
@@ -209,7 +223,7 @@ def audit_gguf_weights(
     zero_scale_detail: dict[str, dict[str, int]] = {}
     layout_errors: list[str] = []
     shard_summaries: list[dict[str, Any]] = []
-    block_chunk = 1_048_576
+    block_chunk = _BLOCK_CHUNK
 
     for shard in files:
         file_bytes = shard.stat().st_size
@@ -312,14 +326,20 @@ def audit_gguf_weights(
                 if zeros:
                     zero_scale_detail[name] = {"zero": zeros, "subnormal": 0, "size": n_blocks, "ggml_type": tname}
                     total_zero_scales += zeros
-            elif scale_offsets:
+            elif gtype == _GGML_TYPE_IQ1_M or scale_offsets:
                 # Quantized super-blocks with FP16 d (and optionally dmin)
                 blks = raw.reshape(n_blocks, blk_bytes)
                 total_blocks_checked += n_blocks
                 t_nf = t_nan = t_pinf = t_ninf = t_zero = t_sub = 0
-                for off in scale_offsets:
+                fields = 1 if gtype == _GGML_TYPE_IQ1_M else len(scale_offsets)
+                for field in range(fields):
                     for b0 in range(0, n_blocks, block_chunk):
-                        u16 = np.ascontiguousarray(blks[b0 : b0 + block_chunk, off : off + 2]).view("<u2").ravel()
+                        chunk = blks[b0 : b0 + block_chunk]
+                        if gtype == _GGML_TYPE_IQ1_M:  # IQ1_M
+                            u16 = _iq1_m_scales(chunk)
+                        else:
+                            off = scale_offsets[field]
+                            u16 = np.ascontiguousarray(chunk[:, off : off + 2]).view("<u2").ravel()
                         st = _scan_fp16_u16(u16)
                         total_scales_checked += int(u16.size)
                         t_nf += st["nonfinite"]
@@ -334,7 +354,7 @@ def audit_gguf_weights(
                         "nan": t_nan,
                         "pos_inf": t_pinf,
                         "neg_inf": t_ninf,
-                        "size": n_blocks * len(scale_offsets),
+                        "size": n_blocks * fields,
                         "ggml_type": tname,
                     }
                     total_nonfinite += t_nf
@@ -345,11 +365,14 @@ def audit_gguf_weights(
                     zero_scale_detail[name] = {
                         "zero": t_zero,
                         "subnormal": t_sub,
-                        "size": n_blocks * len(scale_offsets),
+                        "size": n_blocks * fields,
                         "ggml_type": tname,
                     }
                     total_zero_scales += t_zero
                     total_subnormal_scales += t_sub
+            else:
+                # Knowing a block's size does not mean we checked its values.
+                unknown_tensors.append({"shard": shard.name, "name": name, "ggml_type": gtype})
 
         shard_summaries.append(
             {
@@ -388,8 +411,8 @@ def audit_gguf_weights(
         if status == "PASS":
             status = "WARN"
         reasons.append(
-            f"{len(unknown_tensors)} tensor(s) skipped with unsupported ggml_type ID(s) "
-            "(coverage is partial for unrecognized quantization layouts)"
+            f"{len(unknown_tensors)} tensor(s) skipped without a supported GGUF value check "
+            "(coverage is partial for unscanned layouts)"
         )
 
     return {
