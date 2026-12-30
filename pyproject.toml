@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantcheck"
+version = "0.2.0"
+description = "Pre-release integrity gate for quantized LLMs: catches nonfinite GPTQ scales, multi-token KL drift, <think> mode leaks, and order collapse."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Nabil Azim" },
+]
+keywords = ["llm", "quantization", "safetensors", "gguf", "mlx", "evaluation", "verification"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx>=0.30",
+    "mlx-lm>=0.28",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://na-dev-12.github.io"
+Repository = "https://github.com/na-dev-12/quantcheck"
+Issues = "https://github.com/na-dev-12/quantcheck/issues"
+
+[project.scripts]
+quantcheck = "quantcheck.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

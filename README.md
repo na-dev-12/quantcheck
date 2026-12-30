@@ -1,0 +1,146 @@
+# `quantcheck`
+
+I found a loadable MLX GPTQ checkpoint containing `190,464` nonfinite scale and bias values. A second checkpoint kept nearly identical WikiText-103 perplexity (`32.37131954 → 32.37132035`) after two tied delimiter rows were modified, yet `30` of `64` no-thinking chat replies opened with `<think>` or `</think>`.
+
+`quantcheck` grew out of investigating those failures. It is a portable pre-release integrity gate for quantized language models that separates release-blocking artifact checks from non-blocking runtime diagnostics and explicit deployment memory checks.
+
+Live multi-checkpoint evaluation currently covers `Qwen/Qwen3-0.6B` (`c1899de`) on Apple Silicon (`MLX 0.33.0`, `mlx-lm 0.32.2`). Native GGUF v2/v3 scanning, single-file remote `hf://` HTTP `206` Range scanning, and OpenAI-compatible HTTP serving checks are implemented and unit-tested on synthetic/mock fixtures and remain `experimental`.
+
+---
+
+## What It Catches
+
+1. **Silent nonfinite weights & dead 4-bit groups (`quantcheck weights`):**
+   Stock `mlx-lm 0.32.2` GPTQ at batch size 8 wrote a loadable `335,451,112`-byte `model.safetensors` with `95,232` NaN scales, `95,232` −Inf biases across `layers.12`, `18`, and `22` `self_attn.o_proj`, and `98,304` collapsed constant-code 4-bit groups (all containing packed nibble `0`: `95,232` with nonfinite scales/biases and `3,072` column-0 groups whose scales stayed finite while NaN error propagation collapsed every packed nibble to `0`, decoding to constant nonzero `bias`). `quantcheck gate` short-circuits before importing or running MLX in `0.25 s` warm-cache (`0.47 s` cold scan). Casting `xf` to `mx.float32` at `mlx_lm/quant/gptq.py:47` fixes the batch-8 run end-to-end (`0` nonfinite, `0` dead groups, full gate `PASS`); see [`docs/mlx-gptq-nan-patch.diff`](docs/mlx-gptq-nan-patch.diff).
+
+2. **Multi-token KL drift & `<think>` leakage invisible to prose perplexity (`quantcheck kl`, `quantcheck chat`):**
+   On a post-quantization sequence-tuned build (`Refined-Sequence`, `1,493` edited 4-bit codes in `<think>`/`</think>` tied rows relative to `GPTQ Refined`), 512-article WikiText-103 perplexity changed by `8.1 × 10⁻⁷`. Against unquantized BF16 across `387` continuation positions (`32` prompts), mean token-level forward KL rose `8.15×` vs. its `GPTQ Refined` parent (`0.1605 → 1.3087` nats, prompt-clustered 95% CI `[1.0851, 1.6176]`; opening-token KL `10.2465`, subsequent `355` positions `0.5030`), `30/64` no-thinking streamed replies started with `<think>` (`10`) or `</think>` (`20`), `7/64` (`10.9%`) looped, and `17/32` (`53.1%`) leaked on the built-in zero-overlap prompt suite.
+
+3. **Prompt-unconstrained MCQ tail noise vs. BF16-relative order collapse (`quantcheck order`):**
+   Unprefixed bare-letter MCQ prompts left even BF16 at `17.97%` median `{A,B,C,D}` probability mass (`680/2,376` both-right, `1,305` A/A on ARC-Easy). `quantcheck order` flags median letter mass `< 50%` as `UNCONSTRAINED_TAIL_NOISE` and scores paired forward/reversed accuracy with 95% Wilson CIs, tie bounds, and BF16-relative exact McNemar tests. Adding the constraining prefix `The correct answer is **` raised letter mass to `99.99%` and moved same-item ARC-Challenge (`1,406` Qs) both-right accuracy from `91 → 601` on `GPTQ Refined` and `377 → 605` on `Calibrated`.
+
+4. **Hardware kernel drift & affine tie-break provenance separated as advisories (`quantcheck runtime`, `quantcheck fingerprint`):**
+   Identical BF16 weights quantized with 4-bit group-64 affine settings diverge between MLX CPU (`std::rint`, ties-to-even, `scale = −9.5625`) and Metal (`round`, ties-away-from-zero, `scale = −8.5`) on `1,319,596 / 595,984,384` decoded values (`54,275` same-code value shifts; `6,463` code `8 → 9` shifts decoding to `0.0`), giving `0.0174` nats opening-token forward KL (`95% CI [0.0069, 0.0294]`, `~2.7–2.8%` of the magnitude of `0.62–0.65` nats opening-token 4-bit KLD) and `2/32` top-1 flips (`95% Wilson CI [1.7%, 20.2%]`). In `B=1` vs. `B=8` M5 Max batch controls, `B=1` right-padding (+8) showed `0/151,936` changed logits on prompt 0 while unpadded `B=1` vs. `B=8` shifted logits on unquantized BF16 itself (`max Δ = 0.625`). Reporting runtime drift and tie-break provenance as non-blocking advisories keeps hardware rounding separate from weight corruption.
+
+Full experimental protocols, checkpoint provenance, and statistical tables are in [`docs/BENCHMARK_REPORT.md`](docs/BENCHMARK_REPORT.md) and [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
+
+---
+
+## Install
+
+Requires Python 3.10+. The core package depends only on `numpy`; offline safetensors/GGUF scanning, HTTP `206` Range scanning, OpenAI-compatible HTTP checks, offline trace grading, and `llama.cpp` memory audits run without MLX or a GPU.
+
+```sh
+# Portable core install (Linux / macOS / CI — NumPy only)
+pip install -e .
+
+# Apple Silicon local MLX backend (enables live kl / order / chat / runtime gates)
+pip install -e ".[mlx]"
+```
+
+---
+
+## Quick Start
+
+### Local safetensors + Apple Silicon MLX (verified on `Qwen/Qwen3-0.6B`)
+
+```sh
+# Full BF16-referenced gate with a constraining MCQ prefix (add --strict in CI to fail on WARN / PASS_PARTIAL)
+quantcheck gate /path/to/quantized-ckpt \
+  --ref /path/to/bf16-base \
+  --prefix "The correct answer is **" \
+  --strict \
+  --json-out receipt.json \
+  --md-out scorecard.md
+
+# Sub-second zero-copy local safetensors scan (no MLX required)
+quantcheck weights /path/to/quantized-ckpt
+
+# Token-level forward KL on greedy BF16 continuations (prompt-clustered 95% CI)
+quantcheck kl --ref /path/to/bf16-base --model /path/to/quantized-ckpt
+
+# Paired forward/reversed MCQ check with prompt-validity floor & BF16 McNemar test
+quantcheck order --model /path/to/quantized-ckpt --ref /path/to/bf16-base \
+  --prefix "The correct answer is **"
+
+# No-thinking control-token leakage, EOS stop health, and repetition loops
+quantcheck chat --model /path/to/quantized-ckpt
+
+# Non-blocking runtime batch control & tie-break / decoded-weight diff
+quantcheck runtime --model /path/to/quantized-ckpt --ref /path/to/bf16-base
+quantcheck fingerprint /path/to/quantized-ckpt --mlx-probe --compare /path/to/baseline-ckpt
+```
+
+### Experimental adapters (unit-tested on synthetic binaries & mock HTTP servers)
+
+JSON outputs from these paths include `"experimental": true`. Live validation across 8B–70B+ multi-family Hugging Face repositories is pending.
+
+```sh
+# Native zero-copy GGUF v2/v3 super-block scale scan (Q4_0..Q8_0, Q2_K..Q8_K, IQ*)
+quantcheck weights /path/to/model-Q4_K_M.gguf
+
+# Partial-download single-file remote safetensors scan via HTTP 206 Range (emits PASS_PARTIAL)
+# Pin immutable commits with @<sha>; for sharded repos pass the explicit shard filename.
+quantcheck weights hf://mlx-community/Qwen3-0.6B-4bit/model.safetensors@73e3e38
+
+# Behavioral gates against OpenAI-compatible servers (llama-server / vLLM / SGLang / Ollama)
+quantcheck chat  --openai-url http://127.0.0.1:8080 --model my-model
+quantcheck order --openai-url http://127.0.0.1:8080 --model my-model \
+  --prefix "The correct answer is **"
+
+# Optional opt-in deployment VRAM budget & accounting check
+quantcheck memory run.log --baseline baseline.log --budget-mib 12600
+```
+
+---
+
+## Verdict Semantics & Exit Codes
+
+`quantcheck gate` tracks coverage across all four artifact gates (`weights`, `kl`, `order`, `chat`) and keeps `checkpoint_verdict` separate from opt-in `deployment_verdict` (`--memory-log` / `--budget-mib`):
+
+| Status | Meaning | Default Exit | `--strict` Exit |
+|---|---|---:|---:|
+| `PASS` | All four artifact gates executed and passed | `0` | `0` |
+| `PASS_PARTIAL` | Executed gates passed, but one or more gates were skipped, used unbound external traces, or ran with partial coverage (e.g. `--offline`, no `--ref`, GGUF/remote target, missing MLX) | `0` | `2` |
+| `WARN` | Non-fatal warning (e.g. unconstrained prompt mass `< 50%`, duplicate `lm_head`, KL warn band) | `0` | `2` |
+| `FAIL` | Blocking artifact or deployment budget failure | `2` | `2` |
+| `ERROR` / `UNSUPPORTED` | Gate execution error, incompatible tokenizers, zero scannable remote tensors, or unrecognized status (fail-closed) | `2` | `2` |
+
+Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advisory errors never discard the artifact verdict or JSON receipt. When `weights` fails, `gate` short-circuits immediately without loading MLX or running downstream diagnostics.
+
+---
+
+## Gate Summary
+
+| Layer | Command | Status | What It Checks |
+|---|---|---|---|
+| **Artifact Gate 1** | `quantcheck weights` | Verified on local MLX safetensors; `experimental` for GGUF & remote HTTP Range | Bit-level NaN/+Inf/−Inf on float tensors & GGUF super-block scales, zero/subnormal scales, split all-zero vs. non-zero-decoded constant-code 4-bit groups (`BF16`/`F16`/`F32` scales), layout span integrity, duplicate keys, duplicate `lm_head`. Remote Range scans verify exact `Content-Range` coordinates, record whether `ETag` + total length verified object identity across requests, scope `HF_TOKEN` to trusted HF HTTPS hosts with cross-origin auth stripping, refuse HTTP `200`, and emit `PASS_PARTIAL` (or `UNSUPPORTED` if 0 float tensors exist). |
+| **Artifact Gate 2** | `quantcheck kl` | Verified on `Qwen3-0.6B` MLX | Token-level forward $D_{\text{KL}}(P_{\text{ref}} \| Q_{\text{cand}})$ on greedy BF16 continuations with prompt-clustered 95% bootstrap CI, separate opening vs. subsequent summaries, tokenizer/vocab compatibility check, and strict RFC 8259 JSON (`allow_nan=False`). Thresholds outside `sub_2b` are unvalidated heuristics overrideable via `--max-mean-kl`. |
+| **Artifact Gate 3** | `quantcheck order` | Verified on `Qwen3-0.6B` MLX & traces; `experimental` on OpenAI HTTP | Paired forward/reversed MCQ accuracy, 95% Wilson CIs, `< 50%` median letter-mass `UNCONSTRAINED_TAIL_NOISE` check, tie bounds (`first`/`last`/`unique`), and BF16-relative exact McNemar deltas. |
+| **Artifact Gate 4** | `quantcheck chat` | Verified on `Qwen3-0.6B` MLX & traces; `experimental` on OpenAI HTTP | Dynamically discovered control/reasoning/tool tokens (`added_tokens_decoder`), `enable_thinking=False` leak rate + 95% Wilson CI, EOS stop count, and 3× repeating n-gram loops. |
+| **Deployment Check** | `quantcheck memory` | Verified on `Qwen4-35B-A3B` `llama.cpp` logs | Opt-in `--budget-mib` and `> 2 MiB` self-accounting check (`deployment_verdict`); auxiliary GPU categories (e.g. `rotation`) log as `INFO`. |
+| **Runtime Advisories** | `quantcheck runtime`, `fingerprint` | Verified on M5 Max / H200 / GB10 | Non-blocking `B=1` vs. `B=N` drift with BF16 control & right-padding check, 512-offset/row-count kernel probes, shard SHA-256 receipts, live CPU-vs-GPU tie-break witness, and decoded-float32 vs. packed-code diff (`BF16`/`F16`/`F32`). |
+
+---
+
+## Scope Limits
+
+- Live multi-checkpoint validation covers one model family and size (`Qwen/Qwen3-0.6B` on Apple M5 Max), supplemented by H200 and DGX Spark GB10 kernel sweeps and `Qwen4-35B-A3B` `llama.cpp` memory logs.
+- Scale-tier KL thresholds for `2B–14B` and `14B+` are unvalidated heuristic defaults until multi-scale Hub calibration runs; pass `--max-mean-kl` for explicit policy control.
+- Remote `hf://` scanning inspects a single safetensors file per call (default `model.safetensors`; multi-shard `model.safetensors.index.json` traversal is planned for v0.3) and reads ~11.1% of bytes on a real group-64 checkpoint (scales + biases before norms/headers; `<5%` on the synthetic 256 KB unit-test fixture).
+- Passing `quantcheck` is a pre-upload integrity check, not a substitute for full generative coding, math, or long-context evaluation.
+
+---
+
+## Testing
+
+```sh
+pip install -e ".[dev]"
+pytest -v
+```
+
+`48/48` tests pass on Apple Silicon (`[mlx,dev]`); `46 passed, 2 skipped` run in portable NumPy-only Linux CI across Python 3.10, 3.11, and 3.12, plus an isolated wheel build and non-checkout install test.
+
+## License
+
+Apache-2.0. See [`LICENSE`](LICENSE).

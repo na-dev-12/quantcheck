@@ -1,0 +1,372 @@
+"""Gate 5: Cross-device affine tie-break probe, weight diffing, and reproducibility receipts."""
+
+from __future__ import annotations
+
+import platform
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .weights import read_safetensors_header, resolve_safetensors_paths, sha256_file
+
+
+def _raw_float_view_2d(raw: np.ndarray, dtype: str, rows: int, cols: int) -> np.ndarray:
+    if dtype == "BF16":
+        return raw.view("<u2").reshape(rows, cols)
+    if dtype == "F16":
+        return raw.view("<f2").reshape(rows, cols)
+    if dtype == "F32":
+        return raw.view("<f4").reshape(rows, cols)
+    raise ValueError(f"Unsupported scale/bias dtype for diff: {dtype}")
+
+
+def _to_f32(arr: np.ndarray, dtype: str) -> np.ndarray:
+    if dtype == "BF16":
+        return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    return arr.astype(np.float32)
+
+
+def run_affine_tiebreak_probe_mlx() -> dict[str, Any]:
+    """Run the 64-element affine 4-bit tie-break witness on CPU and GPU streams.
+
+    Row: [-58.5, 76.5, 40.5] + 61 zeros.
+    Round-to-even (CPU std::rint): scale=-9.5625, bias=76.5, codes(col 2,3)=[4, 8], outputs=[38.25, 0.0]
+    Round-half-away-from-zero (Metal round): scale=-8.5, bias=76.5, codes(col 2,3)=[4, 9], outputs=[42.5, 0.0]
+    """
+    import mlx.core as mx
+
+    kw = dict(group_size=64, bits=4, mode="affine")
+    row = mx.array([[-58.5, 76.5, 40.5] + [0.0] * 61], dtype=mx.bfloat16)
+    x = mx.array([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]], dtype=mx.bfloat16)
+    x = mx.pad(x, [(0, 0), (0, 60)])
+    mx.eval(row, x)
+
+    infer_stream = mx.default_device()
+    streams: list[tuple[str, Any]] = [("cpu", mx.cpu)]
+    if mx.metal.is_available() or str(mx.default_device()).startswith("Device(gpu"):
+        streams.append(("gpu", mx.gpu))
+
+    observations: dict[str, dict[str, Any]] = {}
+    for name, stream in streams:
+        w, s, b = mx.quantize(row, stream=stream, **kw)
+        mx.eval(w, s, b)
+        y = mx.quantized_matmul(x, w, s, b, transpose=True, stream=infer_stream, **kw)
+        mx.eval(y)
+        word0 = int(w[0, 0].item())
+        code_col2 = (word0 >> 8) & 0xF
+        code_col3 = (word0 >> 12) & 0xF
+        scale_val = float(s.item())
+        bias_val = float(b.item())
+        out_vals = [float(v) for v in y[:, 0].tolist()]
+        if scale_val == -9.5625 and code_col3 == 8:
+            tie_rule = "ties_to_even"
+        elif scale_val == -8.5 and code_col3 == 9:
+            tie_rule = "ties_away_from_zero"
+        else:
+            tie_rule = "other"
+        observations[name] = {
+            "scale": scale_val,
+            "bias": bias_val,
+            "code_col2": code_col2,
+            "code_col3": code_col3,
+            "output_col2": out_vals[0],
+            "output_col3": out_vals[1],
+            "inferred_tie_rule": tie_rule,
+        }
+
+    diverges = False
+    if "cpu" in observations and "gpu" in observations:
+        diverges = (
+            observations["cpu"]["scale"] != observations["gpu"]["scale"]
+            or observations["cpu"]["code_col3"] != observations["gpu"]["code_col3"]
+            or observations["cpu"]["output_col2"] != observations["gpu"]["output_col2"]
+        )
+
+    gpu_info: dict[str, Any] = {}
+    try:
+        if hasattr(mx, "device_info"):
+            info = mx.device_info()
+            gpu_info = {
+                "architecture": info.get("architecture"),
+                "device_name": info.get("device_name"),
+            }
+        elif hasattr(mx, "metal") and mx.metal.is_available():
+            info = mx.metal.device_info()
+            gpu_info = {
+                "architecture": info.get("architecture"),
+                "device_name": info.get("device_name"),
+            }
+    except Exception:
+        gpu_info = {}
+
+    return {
+        "mlx_version": mx.__version__,
+        "inference_stream": str(infer_stream),
+        "gpu_info": gpu_info,
+        "cpu_vs_gpu_diverges": diverges,
+        "streams": observations,
+    }
+
+
+def diff_quantized_safetensors(
+    target_a: str | Path,
+    target_b: str | Path,
+    *,
+    row_chunk: int = 2048,
+) -> dict[str, Any]:
+    """Compare two MLX 4-bit safetensors checkpoints by BOTH packed codes AND decoded float32 values.
+
+    Separates:
+      - changed_codes vs changed_decoded_f32
+      - changed_value_same_code (same 4-bit nibble, different scale/bias!)
+      - changed_code_same_value (different 4-bit nibble decoding to exact same float32 value, e.g. 0.0!)
+    """
+    path_a = resolve_safetensors_paths(Path(target_a))[0]
+    path_b = resolve_safetensors_paths(Path(target_b))[0]
+
+    off_a, _, _, hdr_a = read_safetensors_header(path_a)
+    off_b, _, _, hdr_b = read_safetensors_header(path_b)
+
+    if set(hdr_a.keys()) != set(hdr_b.keys()):
+        raise ValueError("Checkpoints have different tensor name sets")
+
+    mm_a = np.memmap(path_a, mode="r", dtype=np.uint8, offset=off_a)
+    mm_b = np.memmap(path_b, mode="r", dtype=np.uint8, offset=off_b)
+
+    total_matrices = 0
+    total_positions = 0
+    total_groups = 0
+    changed_matrices = 0
+    changed_groups = 0
+    changed_scales = 0
+    changed_biases = 0
+    changed_codes = 0
+    changed_decoded_f32 = 0
+    changed_value_same_code = 0
+    changed_code_same_value = 0
+    changed_code_both_zero = 0
+    a_only_zero = 0
+    b_only_zero = 0
+    both_zero = 0
+    untouched_float_tensors = 0
+    changed_float_tensors = 0
+
+    quant_prefixes: set[str] = set()
+    for name, spec in hdr_a.items():
+        if spec["dtype"] == "U32" and name.endswith(".weight"):
+            prefix = name[: -len(".weight")]
+            if (prefix + ".scales") in hdr_a and (prefix + ".biases") in hdr_a:
+                quant_prefixes.add(prefix)
+
+    quant_keys = {
+        p + suf for p in quant_prefixes for suf in (".weight", ".scales", ".biases")
+    }
+
+    for name in sorted(hdr_a):
+        if name in quant_keys:
+            continue
+        la, ra = hdr_a[name]["data_offsets"]
+        lb, rb = hdr_b[name]["data_offsets"]
+        if np.array_equal(mm_a[la:ra], mm_b[lb:rb]):
+            untouched_float_tensors += 1
+        else:
+            changed_float_tensors += 1
+
+    shifts = (np.arange(8, dtype=np.uint32) * np.uint32(4))[None, None, :]
+
+    for prefix in sorted(quant_prefixes):
+        w_name = prefix + ".weight"
+        s_name = prefix + ".scales"
+        b_name = prefix + ".biases"
+
+        if hdr_a[w_name]["shape"] != hdr_b[w_name]["shape"]:
+            raise ValueError(f"Shape mismatch on {w_name}")
+        if hdr_a[s_name]["shape"] != hdr_b[s_name]["shape"]:
+            raise ValueError(f"Shape mismatch on {s_name}")
+
+        rows, packed_cols = hdr_a[w_name]["shape"]
+        _, n_groups = hdr_a[s_name]["shape"]
+        words_per_group = packed_cols // n_groups
+        group_size = words_per_group * 8
+
+        total_matrices += 1
+        total_groups += rows * n_groups
+        total_positions += rows * n_groups * group_size
+
+        wla, wra = hdr_a[w_name]["data_offsets"]
+        wlb, wrb = hdr_b[w_name]["data_offsets"]
+        sla, sra = hdr_a[s_name]["data_offsets"]
+        slb, srb = hdr_b[s_name]["data_offsets"]
+        bla, bra = hdr_a[b_name]["data_offsets"]
+        blb, brb = hdr_b[b_name]["data_offsets"]
+
+        sa_dt = hdr_a[s_name]["dtype"]
+        sb_dt = hdr_b[s_name]["dtype"]
+        ba_dt = hdr_a[b_name]["dtype"]
+        bb_dt = hdr_b[b_name]["dtype"]
+
+        wa_all = mm_a[wla:wra].view("<u4").reshape(rows, packed_cols)
+        wb_all = mm_b[wlb:wrb].view("<u4").reshape(rows, packed_cols)
+        sa_all = _raw_float_view_2d(mm_a[sla:sra], sa_dt, rows, n_groups)
+        sb_all = _raw_float_view_2d(mm_b[slb:srb], sb_dt, rows, n_groups)
+        ba_all = _raw_float_view_2d(mm_a[bla:bra], ba_dt, rows, n_groups)
+        bb_all = _raw_float_view_2d(mm_b[blb:brb], bb_dt, rows, n_groups)
+
+        if (
+            sa_dt == sb_dt
+            and ba_dt == bb_dt
+            and np.array_equal(wa_all, wb_all)
+            and np.array_equal(sa_all, sb_all)
+            and np.array_equal(ba_all, bb_all)
+        ):
+            continue
+
+        changed_matrices += 1
+        for r0 in range(0, rows, row_chunk):
+            r1 = min(rows, r0 + row_chunk)
+            wa = wa_all[r0:r1]
+            wb = wb_all[r0:r1]
+            sa_blk = sa_all[r0:r1]
+            sb_blk = sb_all[r0:r1]
+            ba_blk = ba_all[r0:r1]
+            bb_blk = bb_all[r0:r1]
+
+            s_diff = (sa_blk != sb_blk) if sa_dt == sb_dt else (_to_f32(sa_blk, sa_dt) != _to_f32(sb_blk, sb_dt))
+            b_diff = (ba_blk != bb_blk) if ba_dt == bb_dt else (_to_f32(ba_blk, ba_dt) != _to_f32(bb_blk, bb_dt))
+            w_grp_diff = np.any((wa != wb).reshape(r1 - r0, n_groups, words_per_group), axis=2)
+            g_diff = s_diff | b_diff | w_grp_diff
+
+            changed_scales += int(np.count_nonzero(s_diff))
+            changed_biases += int(np.count_nonzero(b_diff))
+            changed_groups += int(np.count_nonzero(g_diff))
+
+            if not np.any(g_diff):
+                continue
+
+            # Only unpack groups that actually differ in code, scale, or bias
+            gi, gj = np.nonzero(g_diff)
+            wa_g = wa.reshape(r1 - r0, n_groups, words_per_group)[gi, gj]
+            wb_g = wb.reshape(r1 - r0, n_groups, words_per_group)[gi, gj]
+
+            ca = ((wa_g[:, :, None] >> shifts) & np.uint32(0xF)).reshape(-1, group_size)
+            cb = ((wb_g[:, :, None] >> shifts) & np.uint32(0xF)).reshape(-1, group_size)
+
+            sa_f = _to_f32(sa_blk[gi, gj], sa_dt)[:, None]
+            sb_f = _to_f32(sb_blk[gi, gj], sb_dt)[:, None]
+            ba_f = _to_f32(ba_blk[gi, gj], ba_dt)[:, None]
+            bb_f = _to_f32(bb_blk[gi, gj], bb_dt)[:, None]
+
+            va = sa_f * ca.astype(np.float32) + ba_f
+            vb = sb_f * cb.astype(np.float32) + bb_f
+
+            code_diff = ca != cb
+            val_diff = va != vb
+            za = va == 0.0
+            zb = vb == 0.0
+
+            changed_codes += int(np.count_nonzero(code_diff))
+            changed_decoded_f32 += int(np.count_nonzero(val_diff))
+            changed_value_same_code += int(np.count_nonzero((~code_diff) & val_diff))
+            cc_sv = code_diff & (~val_diff)
+            changed_code_same_value += int(np.count_nonzero(cc_sv))
+            changed_code_both_zero += int(np.count_nonzero(cc_sv & za & zb))
+            a_only_zero += int(np.count_nonzero(za & (~zb)))
+            b_only_zero += int(np.count_nonzero((~za) & zb))
+            both_zero += int(np.count_nonzero(za & zb))
+
+    return {
+        "gate": "fingerprint_diff",
+        "status": "PASS",
+        "path_a": str(path_a),
+        "path_b": str(path_b),
+        "sha256_a": sha256_file(path_a),
+        "sha256_b": sha256_file(path_b),
+        "summary": {
+            "matrices": total_matrices,
+            "changed_matrices": changed_matrices,
+            "groups": total_groups,
+            "changed_groups": changed_groups,
+            "positions": total_positions,
+            "changed_scales": changed_scales,
+            "changed_biases": changed_biases,
+            "changed_codes": changed_codes,
+            "changed_decoded_f32": changed_decoded_f32,
+            "changed_value_same_code": changed_value_same_code,
+            "changed_code_same_value": changed_code_same_value,
+            "changed_code_both_zero": changed_code_both_zero,
+            "changed_groups_a_only_zero": a_only_zero,
+            "changed_groups_b_only_zero": b_only_zero,
+            "changed_groups_both_zero": both_zero,
+            "untouched_float_tensors": untouched_float_tensors,
+            "changed_float_tensors": changed_float_tensors,
+        },
+    }
+
+
+def audit_fingerprint(
+    target: str | Path,
+    *,
+    compare_to: str | Path | None = None,
+    run_mlx_probe: bool = False,
+) -> dict[str, Any]:
+    """Generate reproducibility receipt, optional MLX tie-break probe, and optional decoded-weight diff."""
+    target_path = Path(target)
+    shards = resolve_safetensors_paths(target_path)
+    shard_receipts = []
+    for s in shards:
+        _, raw_hdr, meta, hdr = read_safetensors_header(s)
+        import hashlib
+
+        shard_receipts.append(
+            {
+                "file": s.name,
+                "file_bytes": s.stat().st_size,
+                "file_sha256": sha256_file(s),
+                "header_sha256": hashlib.sha256(raw_hdr).hexdigest(),
+                "tensor_count": len(hdr),
+                "metadata": meta,
+            }
+        )
+
+    env_info: dict[str, Any] = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "numpy": np.__version__,
+    }
+
+    reasons: list[str] = []
+    status = "PASS"
+    mlx_probe: dict[str, Any] | None = None
+    if run_mlx_probe:
+        mlx_probe = run_affine_tiebreak_probe_mlx()
+        env_info["mlx"] = mlx_probe["mlx_version"]
+        if mlx_probe["cpu_vs_gpu_diverges"]:
+            status = "WARN"
+            reasons.append(
+                "backend tie-break divergence detected on this machine: CPU (ties_to_even) "
+                "and GPU (ties_away_from_zero) produce different 4-bit scales/codes from identical BF16 weights; "
+                "pin and publish conversion_device in the model card"
+            )
+
+    diff_report: dict[str, Any] | None = None
+    if compare_to is not None:
+        diff_report = diff_quantized_safetensors(target_path, compare_to)
+        if diff_report["summary"]["changed_value_same_code"] > 0:
+            reasons.append(
+                f"diff found {diff_report['summary']['changed_value_same_code']:,} weight(s) "
+                "whose decoded float32 value changed without changing their 4-bit code"
+            )
+
+    return {
+        "gate": "fingerprint",
+        "status": status,
+        "target": str(target_path),
+        "reasons": reasons,
+        "environment": env_info,
+        "shards": shard_receipts,
+        "mlx_tiebreak_probe": mlx_probe,
+        "diff": diff_report,
+    }

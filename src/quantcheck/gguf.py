@@ -1,0 +1,425 @@
+"""Native zero-copy GGUF v2/v3 binary tensor scanner (FP16/BF16/F32 + Q/K-quant super-block scales)."""
+
+from __future__ import annotations
+
+import math
+import struct
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .weights import sha256_file
+
+GGUF_MAGIC = b"GGUF"
+
+# GGUF metadata value type IDs
+_GGUF_SCALAR_FMT: dict[int, str] = {
+    0: "<B",   # UINT8
+    1: "<b",   # INT8
+    2: "<H",   # UINT16
+    3: "<h",   # INT16
+    4: "<I",   # UINT32
+    5: "<i",   # INT32
+    6: "<f",   # FLOAT32
+    7: "<?",   # BOOL
+    10: "<Q",  # UINT64
+    11: "<q",  # INT64
+    12: "<d",  # FLOAT64
+}
+
+# ggml_type -> (name, block_elements, block_bytes, scale_offsets_fp16)
+# scale_offsets_fp16 lists byte offsets within each block where an FP16 scale/min (d, dmin) sits.
+GGML_TYPES: dict[int, tuple[str, int, int, tuple[int, ...]]] = {
+    0: ("F32", 1, 4, ()),
+    1: ("F16", 1, 2, ()),
+    2: ("Q4_0", 32, 18, (0,)),
+    3: ("Q4_1", 32, 20, (0, 2)),
+    6: ("Q5_0", 32, 22, (0,)),
+    7: ("Q5_1", 32, 24, (0, 2)),
+    8: ("Q8_0", 32, 34, (0,)),
+    9: ("Q8_1", 32, 36, (0, 2)),
+    10: ("Q2_K", 256, 84, (80, 82)),
+    11: ("Q3_K", 256, 110, (108,)),
+    12: ("Q4_K", 256, 144, (0, 2)),
+    13: ("Q5_K", 256, 176, (0, 2)),
+    14: ("Q6_K", 256, 210, (208,)),
+    15: ("Q8_K", 256, 292, ()),  # F32 d at offset 0 (handled specially)
+    16: ("IQ2_XXS", 256, 66, (0,)),
+    17: ("IQ2_XS", 256, 74, (0,)),
+    18: ("IQ3_XXS", 256, 98, (0,)),
+    19: ("IQ1_S", 256, 50, (0,)),
+    20: ("IQ4_NL", 32, 18, (0,)),
+    21: ("IQ3_S", 256, 110, (0,)),
+    22: ("IQ2_S", 256, 82, (0,)),
+    23: ("IQ4_XS", 256, 136, (0,)),
+    28: ("F64", 1, 8, ()),
+    29: ("IQ1_M", 256, 56, ()),
+    30: ("BF16", 1, 2, ()),
+}
+
+
+def _read_exact(f: Any, n: int) -> bytes:
+    buf = f.read(n)
+    if len(buf) != n:
+        raise ValueError(f"Unexpected EOF reading GGUF header (wanted {n} bytes, got {len(buf)})")
+    return buf
+
+
+def _read_str(f: Any) -> str:
+    n = struct.unpack("<Q", _read_exact(f, 8))[0]
+    return _read_exact(f, n).decode("utf-8", errors="replace")
+
+
+def _read_kv_value(f: Any, vtype: int) -> Any:
+    if vtype in _GGUF_SCALAR_FMT:
+        fmt = _GGUF_SCALAR_FMT[vtype]
+        return struct.unpack(fmt, _read_exact(f, struct.calcsize(fmt)))[0]
+    if vtype == 8:  # STRING
+        return _read_str(f)
+    if vtype == 9:  # ARRAY
+        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
+        if elem_type in _GGUF_SCALAR_FMT:
+            sz = struct.calcsize(_GGUF_SCALAR_FMT[elem_type])
+            # Skip large scalar arrays without materializing millions of Python ints
+            if count > 64:
+                f.seek(sz * count, 1)
+                return f"<array[{count}]>"
+            return [struct.unpack(_GGUF_SCALAR_FMT[elem_type], _read_exact(f, sz))[0] for _ in range(count)]
+        if elem_type == 8:
+            if count > 64:
+                for _ in range(count):
+                    slen = struct.unpack("<Q", _read_exact(f, 8))[0]
+                    f.seek(slen, 1)
+                return f"<str_array[{count}]>"
+            return [_read_str(f) for _ in range(count)]
+        return [_read_kv_value(f, elem_type) for _ in range(count)]
+    raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
+
+
+def parse_gguf_header(path: Path) -> tuple[int, int, dict[str, Any], list[dict[str, Any]]]:
+    """Parse GGUF v2/v3 header and return (version, data_offset, metadata, tensors)."""
+    with path.open("rb") as f:
+        magic = _read_exact(f, 4)
+        if magic != GGUF_MAGIC:
+            raise ValueError(f"{path}: invalid GGUF magic {magic!r}")
+        version, n_tensors, n_kv = struct.unpack("<IQQ", _read_exact(f, 20))
+        if version not in (2, 3):
+            raise ValueError(f"{path}: unsupported GGUF version {version}")
+
+        metadata: dict[str, Any] = {}
+        for _ in range(n_kv):
+            key = _read_str(f)
+            vtype = struct.unpack("<I", _read_exact(f, 4))[0]
+            val = _read_kv_value(f, vtype)
+            if not (isinstance(val, str) and val.startswith("<")):
+                metadata[key] = val
+
+        tensors: list[dict[str, Any]] = []
+        for _ in range(n_tensors):
+            name = _read_str(f)
+            n_dims = struct.unpack("<I", _read_exact(f, 4))[0]
+            dims = list(struct.unpack(f"<{n_dims}Q", _read_exact(f, 8 * n_dims)))
+            ggml_type, offset = struct.unpack("<IQ", _read_exact(f, 12))
+            tensors.append(
+                {
+                    "name": name,
+                    "dims": dims,
+                    "ggml_type": ggml_type,
+                    "offset": offset,
+                }
+            )
+
+        alignment = int(metadata.get("general.alignment", 32))
+        pos = f.tell()
+        rem = pos % alignment
+        data_offset = pos if rem == 0 else pos + (alignment - rem)
+    return version, data_offset, metadata, tensors
+
+
+def _scan_fp16_u16(u16: np.ndarray) -> dict[str, int]:
+    exp = u16 & 0x7C00
+    frac = u16 & 0x03FF
+    is_nf = exp == 0x7C00
+    nan = int(np.count_nonzero(is_nf & (frac != 0)))
+    pos_inf = int(np.count_nonzero(is_nf & (frac == 0) & ((u16 & 0x8000) == 0)))
+    neg_inf = int(np.count_nonzero(is_nf & (frac == 0) & ((u16 & 0x8000) != 0)))
+    is_ze = exp == 0
+    zero = int(np.count_nonzero(is_ze & (frac == 0)))
+    subnormal = int(np.count_nonzero(is_ze & (frac != 0)))
+    return {
+        "nan": nan,
+        "pos_inf": pos_inf,
+        "neg_inf": neg_inf,
+        "nonfinite": nan + pos_inf + neg_inf,
+        "zero": zero,
+        "subnormal": subnormal,
+    }
+
+
+def _scan_bf16_u16(u16: np.ndarray) -> dict[str, int]:
+    exp = u16 & 0x7F80
+    frac = u16 & 0x007F
+    is_nf = exp == 0x7F80
+    nan = int(np.count_nonzero(is_nf & (frac != 0)))
+    pos_inf = int(np.count_nonzero(is_nf & (frac == 0) & ((u16 & 0x8000) == 0)))
+    neg_inf = int(np.count_nonzero(is_nf & (frac == 0) & ((u16 & 0x8000) != 0)))
+    is_ze = exp == 0
+    zero = int(np.count_nonzero(is_ze & (frac == 0)))
+    subnormal = int(np.count_nonzero(is_ze & (frac != 0)))
+    return {
+        "nan": nan,
+        "pos_inf": pos_inf,
+        "neg_inf": neg_inf,
+        "nonfinite": nan + pos_inf + neg_inf,
+        "zero": zero,
+        "subnormal": subnormal,
+    }
+
+
+def audit_gguf_weights(
+    target: str | Path,
+    *,
+    fail_on_zero_scales: bool = False,
+) -> dict[str, Any]:
+    """Zero-copy memmap audit of one or more GGUF v2/v3 files for NaN/Inf/zero super-block scales."""
+    target_path = Path(target)
+    if target_path.is_file():
+        files = [target_path]
+    elif target_path.is_dir():
+        files = sorted(target_path.glob("*.gguf"))
+        if not files:
+            raise FileNotFoundError(f"No .gguf files found in {target_path}")
+    else:
+        raise FileNotFoundError(f"GGUF path not found: {target_path}")
+
+    total_tensors = 0
+    total_file_bytes = 0
+    total_blocks_checked = 0
+    total_scales_checked = 0
+    total_nonfinite = 0
+    total_nan = 0
+    total_pos_inf = 0
+    total_neg_inf = 0
+    total_zero_scales = 0
+    total_subnormal_scales = 0
+    type_counts: dict[str, int] = {}
+    unknown_tensors: list[dict[str, Any]] = []
+    nonfinite_detail: dict[str, dict[str, int]] = {}
+    zero_scale_detail: dict[str, dict[str, int]] = {}
+    layout_errors: list[str] = []
+    shard_summaries: list[dict[str, Any]] = []
+    block_chunk = 1_048_576
+
+    for shard in files:
+        file_bytes = shard.stat().st_size
+        total_file_bytes += file_bytes
+        version, data_offset, metadata, tensors = parse_gguf_header(shard)
+        mm = np.memmap(shard, mode="r", dtype=np.uint8, offset=data_offset)
+        payload_len = file_bytes - data_offset
+
+        for t in tensors:
+            total_tensors += 1
+            name = t["name"]
+            gtype = t["ggml_type"]
+            dims = t["dims"]
+            n_elems = math.prod(dims) if dims else 0
+            if gtype not in GGML_TYPES:
+                tname = f"UNKNOWN_{gtype}"
+                type_counts[tname] = type_counts.get(tname, 0) + 1
+                unknown_tensors.append({"shard": shard.name, "name": name, "ggml_type": gtype})
+                continue
+
+            tname, blk_elems, blk_bytes, scale_offsets = GGML_TYPES[gtype]
+            type_counts[tname] = type_counts.get(tname, 0) + 1
+            if n_elems % blk_elems != 0:
+                layout_errors.append(f"{shard.name}:{name}: elements {n_elems} not divisible by block size {blk_elems}")
+                continue
+            n_blocks = n_elems // blk_elems
+            n_bytes = n_blocks * blk_bytes
+            lo = t["offset"]
+            hi = lo + n_bytes
+            if hi > payload_len:
+                layout_errors.append(f"{shard.name}:{name}: span [{lo},{hi}) exceeds payload {payload_len}")
+                continue
+
+            raw = mm[lo:hi]
+            if gtype == 0:  # F32
+                arr = raw.view("<f4")
+                nan = int(np.count_nonzero(np.isnan(arr)))
+                pinf = int(np.count_nonzero(np.isposinf(arr)))
+                ninf = int(np.count_nonzero(np.isneginf(arr)))
+                nf = nan + pinf + ninf
+                if nf:
+                    nonfinite_detail[name] = {"nonfinite": nf, "nan": nan, "pos_inf": pinf, "neg_inf": ninf, "size": n_elems}
+                    total_nonfinite += nf
+                    total_nan += nan
+                    total_pos_inf += pinf
+                    total_neg_inf += ninf
+            elif gtype == 1:  # F16
+                st = _scan_fp16_u16(raw.view("<u2"))
+                if st["nonfinite"]:
+                    nonfinite_detail[name] = {**{k: st[k] for k in ("nonfinite", "nan", "pos_inf", "neg_inf")}, "size": n_elems}
+                    total_nonfinite += st["nonfinite"]
+                    total_nan += st["nan"]
+                    total_pos_inf += st["pos_inf"]
+                    total_neg_inf += st["neg_inf"]
+            elif gtype == 30:  # BF16
+                st = _scan_bf16_u16(raw.view("<u2"))
+                if st["nonfinite"]:
+                    nonfinite_detail[name] = {**{k: st[k] for k in ("nonfinite", "nan", "pos_inf", "neg_inf")}, "size": n_elems}
+                    total_nonfinite += st["nonfinite"]
+                    total_nan += st["nan"]
+                    total_pos_inf += st["pos_inf"]
+                    total_neg_inf += st["neg_inf"]
+            elif gtype == 28:  # F64
+                arr = raw.view("<f8")
+                nan = int(np.count_nonzero(np.isnan(arr)))
+                pinf = int(np.count_nonzero(np.isposinf(arr)))
+                ninf = int(np.count_nonzero(np.isneginf(arr)))
+                nf = nan + pinf + ninf
+                if nf:
+                    nonfinite_detail[name] = {"nonfinite": nf, "nan": nan, "pos_inf": pinf, "neg_inf": ninf, "size": n_elems}
+                    total_nonfinite += nf
+                    total_nan += nan
+                    total_pos_inf += pinf
+                    total_neg_inf += ninf
+            elif gtype == 15:  # Q8_K (F32 d at offset 0)
+                blks = raw.reshape(n_blocks, blk_bytes)
+                total_blocks_checked += n_blocks
+                total_scales_checked += n_blocks
+                nan = pinf = ninf = zeros = 0
+                for b0 in range(0, n_blocks, block_chunk):
+                    d_f32 = np.ascontiguousarray(blks[b0 : b0 + block_chunk, 0:4]).view("<f4").ravel()
+                    nan += int(np.count_nonzero(np.isnan(d_f32)))
+                    pinf += int(np.count_nonzero(np.isposinf(d_f32)))
+                    ninf += int(np.count_nonzero(np.isneginf(d_f32)))
+                    zeros += int(np.count_nonzero(d_f32 == 0.0))
+                nf = nan + pinf + ninf
+                if nf:
+                    nonfinite_detail[name] = {
+                        "nonfinite": nf,
+                        "nan": nan,
+                        "pos_inf": pinf,
+                        "neg_inf": ninf,
+                        "size": n_blocks,
+                        "ggml_type": tname,
+                    }
+                    total_nonfinite += nf
+                    total_nan += nan
+                    total_pos_inf += pinf
+                    total_neg_inf += ninf
+                if zeros:
+                    zero_scale_detail[name] = {"zero": zeros, "subnormal": 0, "size": n_blocks, "ggml_type": tname}
+                    total_zero_scales += zeros
+            elif scale_offsets:
+                # Quantized super-blocks with FP16 d (and optionally dmin)
+                blks = raw.reshape(n_blocks, blk_bytes)
+                total_blocks_checked += n_blocks
+                t_nf = t_nan = t_pinf = t_ninf = t_zero = t_sub = 0
+                for off in scale_offsets:
+                    for b0 in range(0, n_blocks, block_chunk):
+                        u16 = np.ascontiguousarray(blks[b0 : b0 + block_chunk, off : off + 2]).view("<u2").ravel()
+                        st = _scan_fp16_u16(u16)
+                        total_scales_checked += int(u16.size)
+                        t_nf += st["nonfinite"]
+                        t_nan += st["nan"]
+                        t_pinf += st["pos_inf"]
+                        t_ninf += st["neg_inf"]
+                        t_zero += st["zero"]
+                        t_sub += st["subnormal"]
+                if t_nf:
+                    nonfinite_detail[name] = {
+                        "nonfinite": t_nf,
+                        "nan": t_nan,
+                        "pos_inf": t_pinf,
+                        "neg_inf": t_ninf,
+                        "size": n_blocks * len(scale_offsets),
+                        "ggml_type": tname,
+                    }
+                    total_nonfinite += t_nf
+                    total_nan += t_nan
+                    total_pos_inf += t_pinf
+                    total_neg_inf += t_ninf
+                if t_zero or t_sub:
+                    zero_scale_detail[name] = {
+                        "zero": t_zero,
+                        "subnormal": t_sub,
+                        "size": n_blocks * len(scale_offsets),
+                        "ggml_type": tname,
+                    }
+                    total_zero_scales += t_zero
+                    total_subnormal_scales += t_sub
+
+        shard_summaries.append(
+            {
+                "file": shard.name,
+                "gguf_version": version,
+                "file_bytes": file_bytes,
+                "file_sha256": sha256_file(shard),
+                "tensor_count": len(tensors),
+                "architecture": metadata.get("general.architecture"),
+                "file_type": metadata.get("general.file_type"),
+            }
+        )
+
+    reasons: list[str] = []
+    status = "PASS"
+    if layout_errors:
+        status = "FAIL"
+        reasons.append(f"{len(layout_errors)} GGUF layout error(s)")
+    if total_nonfinite > 0:
+        status = "FAIL"
+        reasons.append(
+            f"{total_nonfinite:,} nonfinite GGUF value(s)/super-block scale(s) across {len(nonfinite_detail)} tensor(s) "
+            f"(nan={total_nan:,}, +inf={total_pos_inf:,}, -inf={total_neg_inf:,})"
+        )
+    if total_zero_scales > 0:
+        if fail_on_zero_scales:
+            status = "FAIL"
+        elif status == "PASS":
+            status = "WARN"
+        reasons.append(
+            f"{total_zero_scales:,} exact-zero super-block scale(s) across {len(zero_scale_detail)} tensor(s) "
+            "(may include legitimately all-zero blocks/rows)"
+        )
+
+    if unknown_tensors:
+        if status == "PASS":
+            status = "WARN"
+        reasons.append(
+            f"{len(unknown_tensors)} tensor(s) skipped with unsupported ggml_type ID(s) "
+            "(coverage is partial for unrecognized quantization layouts)"
+        )
+
+    return {
+        "gate": "weights",
+        "format": "gguf",
+        "experimental": True,
+        "status": status,
+        "target": str(target_path),
+        "reasons": reasons,
+        "summary": {
+            "shards": len(files),
+            "tensor_count": total_tensors,
+            "unknown_tensor_count": len(unknown_tensors),
+            "file_bytes": total_file_bytes,
+            "dtype_counts": type_counts,
+            "checked_quant_blocks": total_blocks_checked,
+            "scale_elements": total_scales_checked,
+            "nonfinite_tensors": len(nonfinite_detail),
+            "nonfinite_total": total_nonfinite,
+            "nan_total": total_nan,
+            "pos_inf_total": total_pos_inf,
+            "neg_inf_total": total_neg_inf,
+            "zero_scales": total_zero_scales,
+            "subnormal_scales": total_subnormal_scales,
+            "checked_4bit_groups": total_blocks_checked,
+            "constant_code_groups": 0,
+        },
+        "shards": shard_summaries,
+        "layout_errors": layout_errors,
+        "unknown_tensors": unknown_tensors,
+        "nonfinite_detail": nonfinite_detail,
+        "zero_scale_detail": zero_scale_detail,
+    }

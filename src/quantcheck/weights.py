@@ -1,0 +1,513 @@
+"""Gate 1: Zero-copy weight integrity audit (safetensors, GGUF v2/v3, and remote HF Range requests)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import struct
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+DTYPE_WIDTH: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+
+_SCALE_SUFFIXES: tuple[str, ...] = (
+    ".scales",
+    ".weight_scale",
+    ".weight_scale_inv",
+    ".input_scale",
+    ".scale",
+)
+
+
+def _is_scale_tensor_name(name: str) -> bool:
+    return name.endswith(_SCALE_SUFFIXES)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_json_reject_dupes(raw: bytes) -> dict[str, Any]:
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key in safetensors header: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_hook)
+
+
+def read_safetensors_header(path: Path) -> tuple[int, bytes, dict[str, Any], dict[str, Any]]:
+    """Read and validate safetensors binary header without loading payload into RAM."""
+    file_size = path.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"{path}: file smaller than 8-byte safetensors header")
+    with path.open("rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        if 8 + header_len > file_size:
+            raise ValueError(f"{path}: header_len={header_len} exceeds file_size={file_size}")
+        raw_header = f.read(header_len)
+    header = _load_json_reject_dupes(raw_header)
+    metadata = header.pop("__metadata__", {})
+    return 8 + header_len, raw_header, metadata, header
+
+
+def _scan_float_bytes(
+    buf: np.ndarray,
+    dtype: str,
+    is_scale: bool,
+    chunk_elems: int = 4_194_304,
+) -> dict[str, int]:
+    """Scan BF16/F16/F32/F64 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal."""
+    out = {
+        "nan": 0,
+        "pos_inf": 0,
+        "neg_inf": 0,
+        "nonfinite": 0,
+        "zero": 0,
+        "subnormal": 0,
+    }
+    if dtype == "BF16":
+        u16 = buf.view("<u2")
+        for start in range(0, u16.size, chunk_elems):
+            x = u16[start : start + chunk_elems]
+            exp = x & 0x7F80
+            frac = x & 0x007F
+            is_nf = exp == 0x7F80
+            if np.any(is_nf):
+                is_nan = is_nf & (frac != 0)
+                is_inf = is_nf & (frac == 0)
+                out["nan"] += int(np.count_nonzero(is_nan))
+                out["pos_inf"] += int(np.count_nonzero(is_inf & ((x & 0x8000) == 0)))
+                out["neg_inf"] += int(np.count_nonzero(is_inf & ((x & 0x8000) != 0)))
+            if is_scale:
+                is_zero_exp = exp == 0
+                if np.any(is_zero_exp):
+                    out["zero"] += int(np.count_nonzero(is_zero_exp & (frac == 0)))
+                    out["subnormal"] += int(np.count_nonzero(is_zero_exp & (frac != 0)))
+    elif dtype == "F16":
+        u16 = buf.view("<u2")
+        for start in range(0, u16.size, chunk_elems):
+            x = u16[start : start + chunk_elems]
+            exp = x & 0x7C00
+            frac = x & 0x03FF
+            is_nf = exp == 0x7C00
+            if np.any(is_nf):
+                is_nan = is_nf & (frac != 0)
+                is_inf = is_nf & (frac == 0)
+                out["nan"] += int(np.count_nonzero(is_nan))
+                out["pos_inf"] += int(np.count_nonzero(is_inf & ((x & 0x8000) == 0)))
+                out["neg_inf"] += int(np.count_nonzero(is_inf & ((x & 0x8000) != 0)))
+            if is_scale:
+                is_zero_exp = exp == 0
+                if np.any(is_zero_exp):
+                    out["zero"] += int(np.count_nonzero(is_zero_exp & (frac == 0)))
+                    out["subnormal"] += int(np.count_nonzero(is_zero_exp & (frac != 0)))
+    elif dtype in ("F32", "F64"):
+        np_dt = np.float32 if dtype == "F32" else np.float64
+        arr = buf.view(np_dt)
+        tiny = float(np.finfo(np_dt).tiny)
+        for start in range(0, arr.size, chunk_elems):
+            x = arr[start : start + chunk_elems]
+            out["nan"] += int(np.count_nonzero(np.isnan(x)))
+            out["pos_inf"] += int(np.count_nonzero(np.isposinf(x)))
+            out["neg_inf"] += int(np.count_nonzero(np.isneginf(x)))
+            if is_scale:
+                ax = np.abs(x)
+                out["zero"] += int(np.count_nonzero(ax == 0.0))
+                out["subnormal"] += int(np.count_nonzero((ax > 0.0) & (ax < tiny)))
+    out["nonfinite"] = out["nan"] + out["pos_inf"] + out["neg_inf"]
+    return out
+
+
+def _decode_group_floats_f32(
+    raw_u8: np.ndarray | None,
+    dtype: str | None,
+    rows: int,
+    n_groups: int,
+) -> np.ndarray | None:
+    """View a 2D BF16/F16/F32 scale or bias buffer ready for chunked float32 decoding."""
+    if raw_u8 is None or dtype not in ("BF16", "F16", "F32"):
+        return None
+    if dtype == "F32":
+        return raw_u8.view("<f4").reshape(rows, n_groups)
+    if dtype == "F16":
+        return raw_u8.view("<f2").reshape(rows, n_groups)
+    return raw_u8.view("<u2").reshape(rows, n_groups)
+
+
+def _slice_to_f32(arr: np.ndarray, dtype: str) -> np.ndarray:
+    if dtype == "BF16":
+        return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    return arr.astype(np.float32)
+
+
+def _count_constant_4bit_groups(
+    raw_u8: np.ndarray,
+    scales_u8: np.ndarray | None,
+    scales_dtype: str | None,
+    biases_u8: np.ndarray | None,
+    biases_dtype: str | None,
+    weight_shape: list[int],
+    scales_shape: list[int],
+    row_chunk: int = 2048,
+) -> tuple[int, int, int]:
+    """Count constant 4-bit MLX packed groups, splitting all-zero decoded groups from nonzero dead groups.
+
+    Returns (nonzero_constant_groups, all_zero_groups, total_groups).
+    """
+    if len(weight_shape) != 2 or len(scales_shape) != 2:
+        return 0, 0, 0
+    rows, packed_cols = weight_shape
+    s_rows, n_groups = scales_shape
+    if rows != s_rows or n_groups <= 0 or packed_cols % n_groups != 0:
+        return 0, 0, 0
+    words_per_group = packed_cols // n_groups
+    u32 = raw_u8.view("<u4").reshape(rows, packed_cols)
+
+    s_view = _decode_group_floats_f32(scales_u8, scales_dtype, rows, n_groups)
+    b_view = _decode_group_floats_f32(biases_u8, biases_dtype, rows, n_groups)
+
+    nonzero_const = 0
+    all_zero_const = 0
+    total_groups = rows * n_groups
+    for r0 in range(0, rows, row_chunk):
+        r1 = min(rows, r0 + row_chunk)
+        blk = u32[r0:r1].reshape(r1 - r0, n_groups, words_per_group)
+        first_nib = (blk[:, :, 0] & np.uint32(0xF)).astype(np.uint32)
+        rep_word = first_nib * np.uint32(0x11111111)
+        all_same = np.all(blk == rep_word[:, :, None], axis=2)
+        if not np.any(all_same):
+            continue
+        if s_view is not None and b_view is not None and scales_dtype is not None and biases_dtype is not None:
+            sc = _slice_to_f32(s_view[r0:r1], scales_dtype)
+            bi = _slice_to_f32(b_view[r0:r1], biases_dtype)
+            decoded = sc * first_nib.astype(np.float32) + bi
+            is_zero = all_same & ((sc == 0.0) | (decoded == 0.0))
+            all_zero_const += int(np.count_nonzero(is_zero))
+            nonzero_const += int(np.count_nonzero(all_same & (~is_zero)))
+        else:
+            nonzero_const += int(np.count_nonzero(all_same))
+    return nonzero_const, all_zero_const, total_groups
+
+
+def resolve_safetensors_paths(target: Path) -> list[Path]:
+    if target.is_file():
+        return [target]
+    if target.is_dir():
+        files = sorted(target.glob("*.safetensors"))
+        if not files:
+            raise FileNotFoundError(f"No .safetensors files found in {target}")
+        return files
+    raise FileNotFoundError(f"Path not found: {target}")
+
+
+def audit_weights(
+    target: str | Path,
+    *,
+    per_tensor_hashes: bool = False,
+    fail_on_zero_scales: bool = False,
+    max_nonzero_constant_group_ratio: float = 0.01,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Audit weights across local safetensors, local GGUF v2/v3, or remote hf:// / http(s):// URIs."""
+    target_str = str(target)
+    if target_str.startswith(("hf://", "http://", "https://")):
+        if per_tensor_hashes:
+            raise ValueError("per_tensor_hashes is not supported for partial-download remote HTTP Range scans")
+        from .remote import audit_remote_safetensors
+
+        return audit_remote_safetensors(
+            target_str,
+            token=token,
+            fail_on_zero_scales=fail_on_zero_scales,
+        )
+
+    target_path = Path(target_str)
+    if target_path.is_file() and target_path.suffix.lower() == ".gguf":
+        from .gguf import audit_gguf_weights
+
+        return audit_gguf_weights(target_path, fail_on_zero_scales=fail_on_zero_scales)
+    if target_path.is_dir() and not list(target_path.glob("*.safetensors")) and list(target_path.glob("*.gguf")):
+        from .gguf import audit_gguf_weights
+
+        return audit_gguf_weights(target_path, fail_on_zero_scales=fail_on_zero_scales)
+
+    shard_paths = resolve_safetensors_paths(target_path)
+    config: dict[str, Any] = {}
+    config_path = (target_path / "config.json") if target_path.is_dir() else (target_path.parent / "config.json")
+    if config_path.is_file():
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except Exception:
+            config = {}
+
+    total_tensors = 0
+    total_file_bytes = 0
+    total_payload_bytes = 0
+    dtype_counts: dict[str, int] = {}
+    nonfinite_tensors: dict[str, dict[str, int]] = {}
+    zero_scale_tensors: dict[str, dict[str, int]] = {}
+    constant_group_tensors: dict[str, dict[str, int]] = {}
+    tensor_hashes: dict[str, str] = {}
+    shard_summaries: list[dict[str, Any]] = []
+    all_tensor_names: set[str] = set()
+
+    total_nonfinite = 0
+    total_nan = 0
+    total_pos_inf = 0
+    total_neg_inf = 0
+    total_zero_scales = 0
+    total_subnormal_scales = 0
+    total_scale_elements = 0
+    total_nonzero_constant_groups = 0
+    total_all_zero_groups = 0
+    total_checked_groups = 0
+    layout_errors: list[str] = []
+
+    quant_cfg = config.get("quantization") or {}
+    default_bits = quant_cfg.get("bits")
+    default_group_size = quant_cfg.get("group_size")
+
+    for shard in shard_paths:
+        data_offset, raw_header, metadata, header = read_safetensors_header(shard)
+        file_bytes = shard.stat().st_size
+        total_file_bytes += file_bytes
+        header_sha256 = hashlib.sha256(raw_header).hexdigest()
+        file_sha256 = sha256_file(shard)
+
+        raw_mm = np.memmap(shard, mode="r", dtype=np.uint8, offset=data_offset)
+        shard_payload_bytes = file_bytes - data_offset
+        total_payload_bytes += shard_payload_bytes
+
+        cursor = 0
+        for name, spec in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
+            lo, hi = spec["data_offsets"]
+            dtype = spec["dtype"]
+            shape = spec["shape"]
+            expected = math.prod(shape) * DTYPE_WIDTH[dtype] if dtype in DTYPE_WIDTH else (hi - lo)
+            if lo != cursor or (hi - lo) != expected:
+                layout_errors.append(
+                    f"{shard.name}:{name}: span [{lo},{hi}) expected [{cursor},{cursor+expected})"
+                )
+            cursor = hi
+        if cursor != shard_payload_bytes:
+            layout_errors.append(
+                f"{shard.name}: payload span ends at {cursor}, file payload is {shard_payload_bytes}"
+            )
+
+        for name, spec in header.items():
+            all_tensor_names.add(name)
+            total_tensors += 1
+            dtype = spec["dtype"]
+            dtype_counts[dtype] = dtype_counts.get(dtype, 0) + 1
+            lo, hi = spec["data_offsets"]
+            buf = raw_mm[lo:hi]
+            if per_tensor_hashes:
+                tensor_hashes[name] = hashlib.sha256(buf.tobytes()).hexdigest()
+
+            is_scale = _is_scale_tensor_name(name)
+            if dtype in ("BF16", "F16", "F32", "F64"):
+                stats = _scan_float_bytes(buf, dtype, is_scale=is_scale)
+                if stats["nonfinite"] > 0:
+                    nonfinite_tensors[name] = {
+                        "nonfinite": stats["nonfinite"],
+                        "nan": stats["nan"],
+                        "pos_inf": stats["pos_inf"],
+                        "neg_inf": stats["neg_inf"],
+                        "size": math.prod(spec["shape"]),
+                    }
+                    total_nonfinite += stats["nonfinite"]
+                    total_nan += stats["nan"]
+                    total_pos_inf += stats["pos_inf"]
+                    total_neg_inf += stats["neg_inf"]
+                if is_scale:
+                    n_elem = math.prod(spec["shape"])
+                    total_scale_elements += n_elem
+                    if stats["zero"] > 0 or stats["subnormal"] > 0:
+                        zero_scale_tensors[name] = {
+                            "zero": stats["zero"],
+                            "subnormal": stats["subnormal"],
+                            "size": n_elem,
+                        }
+                        total_zero_scales += stats["zero"]
+                        total_subnormal_scales += stats["subnormal"]
+
+            if dtype == "U32" and name.endswith(".weight"):
+                prefix = name[: -len(".weight")]
+                scales_key = prefix + ".scales"
+                biases_key = prefix + ".biases"
+                if scales_key in header:
+                    w_shape = spec["shape"]
+                    s_shape = header[scales_key]["shape"]
+                    gs = default_group_size
+                    if prefix in quant_cfg and isinstance(quant_cfg[prefix], dict):
+                        gs = quant_cfg[prefix].get("group_size", gs)
+                    bits = default_bits
+                    if prefix in quant_cfg and isinstance(quant_cfg[prefix], dict):
+                        bits = quant_cfg[prefix].get("bits", bits)
+                    is_4bit = False
+                    if len(w_shape) == 2 and len(s_shape) == 2 and s_shape[1] > 0:
+                        if bits == 4:
+                            is_4bit = True
+                        elif bits is None and gs and (w_shape[1] * 32 == s_shape[1] * gs * 4):
+                            is_4bit = True
+                        elif bits is None and gs is None and (w_shape[1] == s_shape[1] * 8):
+                            is_4bit = True
+                    if is_4bit:
+                        slo, shi = header[scales_key]["data_offsets"]
+                        s_buf = raw_mm[slo:shi]
+                        b_buf = None
+                        b_dtype = None
+                        if biases_key in header:
+                            blo, bhi = header[biases_key]["data_offsets"]
+                            b_buf = raw_mm[blo:bhi]
+                            b_dtype = header[biases_key]["dtype"]
+                        nz_c, z_c, tg = _count_constant_4bit_groups(
+                            buf,
+                            s_buf,
+                            header[scales_key]["dtype"],
+                            b_buf,
+                            b_dtype,
+                            w_shape,
+                            s_shape,
+                        )
+                        total_checked_groups += tg
+                        total_nonzero_constant_groups += nz_c
+                        total_all_zero_groups += z_c
+                        if nz_c > 0 or z_c > 0:
+                            constant_group_tensors[name] = {
+                                "nonzero_constant_groups": nz_c,
+                                "all_zero_groups": z_c,
+                                "total_groups": tg,
+                            }
+
+        shard_summaries.append(
+            {
+                "file": shard.name,
+                "file_bytes": file_bytes,
+                "payload_bytes": shard_payload_bytes,
+                "header_bytes": len(raw_header),
+                "header_sha256": header_sha256,
+                "file_sha256": file_sha256,
+                "metadata": metadata,
+                "tensor_count": len(header),
+            }
+        )
+
+    tie_declared = config.get("tie_word_embeddings")
+    has_lm_head = any(n.startswith("lm_head.") for n in all_tensor_names)
+    tied_head_warning = bool(tie_declared is True and has_lm_head)
+
+    reasons: list[str] = []
+    status = "PASS"
+    if layout_errors:
+        status = "FAIL"
+        reasons.append(f"{len(layout_errors)} safetensors layout error(s)")
+    if total_nonfinite > 0:
+        status = "FAIL"
+        reasons.append(
+            f"{total_nonfinite:,} nonfinite value(s) across {len(nonfinite_tensors)} tensor(s) "
+            f"(nan={total_nan:,}, +inf={total_pos_inf:,}, -inf={total_neg_inf:,})"
+        )
+    if total_zero_scales > 0:
+        if fail_on_zero_scales:
+            status = "FAIL"
+        elif status == "PASS":
+            status = "WARN"
+        reasons.append(
+            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_tensors)} tensor(s) "
+            "(verify against BF16 source for legitimately all-zero rows/blocks)"
+        )
+
+    if total_subnormal_scales > 0:
+        if status == "PASS":
+            status = "WARN"
+        reasons.append(
+            f"{total_subnormal_scales:,} subnormal scale(s) across {len(zero_scale_tensors)} tensor(s)"
+        )
+
+    nz_ratio = (total_nonzero_constant_groups / total_checked_groups) if total_checked_groups else 0.0
+    if nz_ratio > max_nonzero_constant_group_ratio:
+        status = "FAIL"
+        reasons.append(
+            f"nonzero constant-code dead groups {total_nonzero_constant_groups:,}/{total_checked_groups:,} "
+            f"({nz_ratio:.4%}) exceeds threshold {max_nonzero_constant_group_ratio:.2%}"
+        )
+    elif total_nonzero_constant_groups > 0 and status == "PASS":
+        status = "WARN"
+        reasons.append(
+            f"{total_nonzero_constant_groups:,}/{total_checked_groups:,} nonzero constant-code dead groups"
+        )
+    if total_all_zero_groups > 0 and status == "PASS":
+        reasons.append(
+            f"info: {total_all_zero_groups:,}/{total_checked_groups:,} all-zero decoded groups (may be unused vocab/pruned)"
+        )
+    if tied_head_warning:
+        if status == "PASS":
+            status = "WARN"
+        reasons.append("tie_word_embeddings=true but lm_head.* tensor present in safetensors")
+
+    result: dict[str, Any] = {
+        "gate": "weights",
+        "format": "safetensors",
+        "status": status,
+        "target": str(target_path),
+        "reasons": reasons,
+        "summary": {
+            "shards": len(shard_paths),
+            "tensor_count": total_tensors,
+            "file_bytes": total_file_bytes,
+            "payload_bytes": total_payload_bytes,
+            "dtype_counts": dtype_counts,
+            "nonfinite_tensors": len(nonfinite_tensors),
+            "nonfinite_total": total_nonfinite,
+            "nan_total": total_nan,
+            "pos_inf_total": total_pos_inf,
+            "neg_inf_total": total_neg_inf,
+            "scale_elements": total_scale_elements,
+            "zero_scales": total_zero_scales,
+            "subnormal_scales": total_subnormal_scales,
+            "checked_4bit_groups": total_checked_groups,
+            "constant_code_groups": total_nonzero_constant_groups + total_all_zero_groups,
+            "nonzero_constant_groups": total_nonzero_constant_groups,
+            "all_zero_groups": total_all_zero_groups,
+            "nonzero_constant_group_ratio": nz_ratio,
+            "tie_word_embeddings": tie_declared,
+            "has_lm_head_tensor": has_lm_head,
+        },
+        "shards": shard_summaries,
+        "layout_errors": layout_errors,
+        "nonfinite_detail": nonfinite_tensors,
+        "zero_scale_detail": zero_scale_tensors,
+        "constant_group_detail": constant_group_tensors,
+    }
+    if per_tensor_hashes:
+        result["tensor_sha256"] = tensor_hashes
+    return result

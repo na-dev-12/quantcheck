@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install quantcheck (core + dev)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run portable pytest suite
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: pytest -v
+
+      - name: Verify CLI entrypoint
+        run: |
+          quantcheck --version
+          quantcheck --help > /dev/null
+
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Verify LICENSE in wheel and test isolated non-checkout install
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          python -c '
+          import glob, zipfile
+          whl = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("LICENSE") for n in names), f"LICENSE missing from wheel: {names}"
+          print("Verified LICENSE bundled in", whl)
+          '
+          python -m venv /tmp/qc-wheel-test
+          /tmp/qc-wheel-test/bin/pip install --upgrade pip
+          /tmp/qc-wheel-test/bin/pip install dist/*.whl pytest
+          cd /tmp
+          /tmp/qc-wheel-test/bin/quantcheck --version
+          /tmp/qc-wheel-test/bin/pytest -v "$GITHUB_WORKSPACE/tests"
