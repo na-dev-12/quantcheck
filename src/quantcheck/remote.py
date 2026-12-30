@@ -305,6 +305,7 @@ def audit_remote_safetensors(
     groups = _coalesce_spans(target_spans)
     nonfinite_detail: dict[str, dict[str, int]] = {}
     zero_scale_detail: dict[str, dict[str, int]] = {}
+    subnormal_scale_detail: dict[str, dict[str, int]] = {}
     total_nonfinite = total_nan = total_pos_inf = total_neg_inf = 0
     total_zero_scales = total_subnormal_scales = total_scale_elements = 0
 
@@ -341,13 +342,17 @@ def audit_remote_safetensors(
             if is_scale:
                 n_elem = math.prod(spec["shape"])
                 total_scale_elements += n_elem
-                if st["zero"] > 0 or st["subnormal"] > 0:
+                if st["zero"] > 0:
                     zero_scale_detail[name] = {
                         "zero": st["zero"],
-                        "subnormal": st["subnormal"],
                         "size": n_elem,
                     }
                     total_zero_scales += st["zero"]
+                if st["subnormal"] > 0:
+                    subnormal_scale_detail[name] = {
+                        "subnormal": st["subnormal"],
+                        "size": n_elem,
+                    }
                     total_subnormal_scales += st["subnormal"]
 
     reasons: list[str] = []
@@ -377,7 +382,7 @@ def audit_remote_safetensors(
             if status == "PASS_PARTIAL":
                 status = "WARN"
             reasons.append(
-                f"{total_subnormal_scales:,} subnormal scale(s) across {len(zero_scale_detail)} remote tensor(s)"
+                f"{total_subnormal_scales:,} subnormal scale(s) across {len(subnormal_scale_detail)} remote tensor(s)"
             )
         reasons.append(
             "partial coverage: single-file HTTP 206 Range scan inspects eligible float scales/biases/norms only; "
@@ -427,8 +432,11 @@ def audit_remote_safetensors(
             "neg_inf_total": total_neg_inf,
             "scale_elements": total_scale_elements,
             "zero_scales": total_zero_scales,
+            "zero_scale_tensors": len(zero_scale_detail),
             "subnormal_scales": total_subnormal_scales,
+            "subnormal_scale_tensors": len(subnormal_scale_detail),
         },
         "nonfinite_detail": nonfinite_detail,
         "zero_scale_detail": zero_scale_detail,
+        "subnormal_scale_detail": subnormal_scale_detail,
     }

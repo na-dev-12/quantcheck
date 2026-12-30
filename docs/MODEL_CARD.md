@@ -12,9 +12,9 @@ tags:
 license: apache-2.0
 ---
 
-# `quantcheck` (v0.2.0): Pre-Release Integrity Gate & BF16-Controlled Reference Study
+# `quantcheck` (v0.3.0): Pre-Release Integrity Gate & BF16-Controlled Reference Study
 
-This card summarizes checkpoint identities, measured gate outcomes, and release decisions from the `Qwen/Qwen3-0.6B` (`c1899de`) diagnostic study conducted with `quantcheck` v0.2.0 on Apple M5 Max (`applegpu_g17s`, `MLX 0.33.0`, `mlx-lm 0.32.2`, `NumPy 2.6.0`, Python `3.12.16`). For full protocols, group cross-tabulations, and hardware kernel sweeps, see [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
+This card summarizes checkpoint identities, measured gate outcomes, and release decisions from the `Qwen/Qwen3-0.6B` (`c1899de`) diagnostic study conducted with `quantcheck` on Apple M5 Max (`applegpu_g17s`, `MLX 0.33.0`, `mlx-lm 0.32.2`, `NumPy 2.6.0`, Python `3.12.16`), along with v0.3.0 GGUF `IQ1_M` verification on two public Apache-2.0 GGUF checkpoints. For full protocols, group cross-tabulations, GGUF `IQ1_M` receipts, and hardware kernel sweeps, see [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
 ---
 
@@ -54,7 +54,7 @@ quantcheck gate /path/to/mlx-checkpoint \
   --json-out receipt.json \
   --md-out scorecard.md
 
-# Experimental NumPy-only adapters (synthetic/mock unit-tested)
+# NumPy-only adapters (GGUF IQ1_M verified on 2 public files; general GGUF/remote/HTTP experimental)
 pip install -e .
 quantcheck weights /path/to/model-Q4_K_M.gguf
 quantcheck weights hf://mlx-community/Qwen3-0.6B-4bit/model.safetensors@73e3e38
@@ -88,5 +88,5 @@ Verified in isolation on the exact failing `batch_size=8` `Qwen3-0.6B` calibrati
 ## Prior Art, Scope Limits, and Licensing
 
 - **Prior art:** MLX CPU vs. Metal tie-breaking (`std::rint` vs. `round`) is documented in MLX (`mlx/backend/cpu/quantized.cpp`, `mlx/backend/metal/kernels/quantized.h`) and [Turbospark](https://github.com/whit3rabbit/turbospark). Batch-size nondeterminism is documented by [Thinking Machines](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) and MLX issues [#4819](https://github.com/ml-explore/mlx/issues/4819) and [#5234](https://github.com/ml-explore/mlx/issues/5234).
-- **Scope limits:** Live checkpoint audits ran on `Qwen/Qwen3-0.6B` on one Apple M5 Max. Scale tiers beyond `sub_2b` are unvalidated heuristic defaults. Native GGUF v2/v3 scanning, single-file remote `hf://` HTTP `206` Range scanning (`PASS_PARTIAL`), and OpenAI-compatible HTTP serving adapters remain `experimental` until validated across live 8B–70B+ multi-family Hub repositories.
+- **Scope limits:** Live MLX checkpoint audits ran on `Qwen/Qwen3-0.6B` on one Apple M5 Max; live GGUF `IQ1_M` verification ran on `Qwen3-0.6B-UD-IQ1_M.gguf` and `SmolLM2-135M-Instruct.i1-IQ1_M.gguf`. Scale tiers beyond `sub_2b` are unvalidated heuristic defaults. General multi-shard GGUF scanning, single-file remote `hf://` HTTP `206` Range scanning (`PASS_PARTIAL`), and OpenAI-compatible HTTP serving adapters remain `experimental` until validated across live 8B–70B+ multi-family Hub repositories.
 - **License:** `quantcheck` is Apache-2.0 (`https://github.com/na-dev-12/quantcheck/blob/main/LICENSE`) with zero bundled weights or benchmark text. `Qwen/Qwen3-0.6B` (`c1899de`) and `mlx-community/Qwen3-0.6B-4bit` (`73e3e38`) list Apache-2.0; if converted weights are hosted separately, follow Apache-2.0 Section 4.

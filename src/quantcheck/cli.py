@@ -1,4 +1,4 @@
-"""Command-line interface for quantcheck v0.2.0."""
+"""Command-line interface for quantcheck."""
 
 from __future__ import annotations
 

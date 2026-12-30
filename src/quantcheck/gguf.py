@@ -1,4 +1,4 @@
-"""Native zero-copy GGUF v2/v3 binary tensor scanner (FP16/BF16/F32 + Q/K-quant super-block scales)."""
+"""Native zero-copy GGUF v2/v3 binary tensor scanner (FP16/BF16/F32/F64 + Q/K/IQ super-block scales, including split-scale IQ1_M)."""
 
 from __future__ import annotations
 
@@ -133,6 +133,8 @@ def parse_gguf_header(path: Path) -> tuple[int, int, dict[str, Any], list[dict[s
             )
 
         alignment = int(metadata.get("general.alignment", 32))
+        if alignment <= 0:
+            raise ValueError(f"{path}: invalid GGUF alignment {alignment}")
         pos = f.tell()
         rem = pos % alignment
         data_offset = pos if rem == 0 else pos + (alignment - rem)
@@ -191,6 +193,26 @@ def _scan_bf16_u16(u16: np.ndarray) -> dict[str, int]:
     }
 
 
+def _scan_f32_u32(u32: np.ndarray) -> dict[str, int]:
+    exp = u32 & np.uint32(0x7F800000)
+    frac = u32 & np.uint32(0x007FFFFF)
+    is_nf = exp == np.uint32(0x7F800000)
+    nan = int(np.count_nonzero(is_nf & (frac != 0)))
+    pos_inf = int(np.count_nonzero(is_nf & (frac == 0) & ((u32 & np.uint32(0x80000000)) == 0)))
+    neg_inf = int(np.count_nonzero(is_nf & (frac == 0) & ((u32 & np.uint32(0x80000000)) != 0)))
+    is_ze = exp == 0
+    zero = int(np.count_nonzero(is_ze & (frac == 0)))
+    subnormal = int(np.count_nonzero(is_ze & (frac != 0)))
+    return {
+        "nan": nan,
+        "pos_inf": pos_inf,
+        "neg_inf": neg_inf,
+        "nonfinite": nan + pos_inf + neg_inf,
+        "zero": zero,
+        "subnormal": subnormal,
+    }
+
+
 def audit_gguf_weights(
     target: str | Path,
     *,
@@ -219,8 +241,9 @@ def audit_gguf_weights(
     total_subnormal_scales = 0
     type_counts: dict[str, int] = {}
     unknown_tensors: list[dict[str, Any]] = []
-    nonfinite_detail: dict[str, dict[str, int]] = {}
-    zero_scale_detail: dict[str, dict[str, int]] = {}
+    nonfinite_detail: dict[str, dict[str, Any]] = {}
+    zero_scale_detail: dict[str, dict[str, Any]] = {}
+    subnormal_scale_detail: dict[str, dict[str, Any]] = {}
     layout_errors: list[str] = []
     shard_summaries: list[dict[str, Any]] = []
     block_chunk = _BLOCK_CHUNK
@@ -302,13 +325,15 @@ def audit_gguf_weights(
                 blks = raw.reshape(n_blocks, blk_bytes)
                 total_blocks_checked += n_blocks
                 total_scales_checked += n_blocks
-                nan = pinf = ninf = zeros = 0
+                nan = pinf = ninf = zeros = subnormals = 0
                 for b0 in range(0, n_blocks, block_chunk):
-                    d_f32 = np.ascontiguousarray(blks[b0 : b0 + block_chunk, 0:4]).view("<f4").ravel()
-                    nan += int(np.count_nonzero(np.isnan(d_f32)))
-                    pinf += int(np.count_nonzero(np.isposinf(d_f32)))
-                    ninf += int(np.count_nonzero(np.isneginf(d_f32)))
-                    zeros += int(np.count_nonzero(d_f32 == 0.0))
+                    d_u32 = np.ascontiguousarray(blks[b0 : b0 + block_chunk, 0:4]).view("<u4").ravel()
+                    st = _scan_f32_u32(d_u32)
+                    nan += st["nan"]
+                    pinf += st["pos_inf"]
+                    ninf += st["neg_inf"]
+                    zeros += st["zero"]
+                    subnormals += st["subnormal"]
                 nf = nan + pinf + ninf
                 if nf:
                     nonfinite_detail[name] = {
@@ -324,10 +349,13 @@ def audit_gguf_weights(
                     total_pos_inf += pinf
                     total_neg_inf += ninf
                 if zeros:
-                    zero_scale_detail[name] = {"zero": zeros, "subnormal": 0, "size": n_blocks, "ggml_type": tname}
+                    zero_scale_detail[name] = {"zero": zeros, "size": n_blocks, "ggml_type": tname}
                     total_zero_scales += zeros
+                if subnormals:
+                    subnormal_scale_detail[name] = {"subnormal": subnormals, "size": n_blocks, "ggml_type": tname}
+                    total_subnormal_scales += subnormals
             elif gtype == _GGML_TYPE_IQ1_M or scale_offsets:
-                # Quantized super-blocks with FP16 d (and optionally dmin)
+                # Quantized super-blocks with FP16 d (and optionally dmin), including split-scale IQ1_M
                 blks = raw.reshape(n_blocks, blk_bytes)
                 total_blocks_checked += n_blocks
                 t_nf = t_nan = t_pinf = t_ninf = t_zero = t_sub = 0
@@ -335,7 +363,7 @@ def audit_gguf_weights(
                 for field in range(fields):
                     for b0 in range(0, n_blocks, block_chunk):
                         chunk = blks[b0 : b0 + block_chunk]
-                        if gtype == _GGML_TYPE_IQ1_M:  # IQ1_M
+                        if gtype == _GGML_TYPE_IQ1_M:
                             u16 = _iq1_m_scales(chunk)
                         else:
                             off = scale_offsets[field]
@@ -361,14 +389,19 @@ def audit_gguf_weights(
                     total_nan += t_nan
                     total_pos_inf += t_pinf
                     total_neg_inf += t_ninf
-                if t_zero or t_sub:
+                if t_zero:
                     zero_scale_detail[name] = {
                         "zero": t_zero,
-                        "subnormal": t_sub,
                         "size": n_blocks * fields,
                         "ggml_type": tname,
                     }
                     total_zero_scales += t_zero
+                if t_sub:
+                    subnormal_scale_detail[name] = {
+                        "subnormal": t_sub,
+                        "size": n_blocks * fields,
+                        "ggml_type": tname,
+                    }
                     total_subnormal_scales += t_sub
             else:
                 # Knowing a block's size does not mean we checked its values.
@@ -387,6 +420,7 @@ def audit_gguf_weights(
         )
 
     reasons: list[str] = []
+    info_notes: list[str] = []
     status = "PASS"
     if layout_errors:
         status = "FAIL"
@@ -406,6 +440,12 @@ def audit_gguf_weights(
             f"{total_zero_scales:,} exact-zero super-block scale(s) across {len(zero_scale_detail)} tensor(s) "
             "(may include legitimately all-zero blocks/rows)"
         )
+    if total_subnormal_scales > 0:
+        # Finite FP16/F32 subnormal scales are common in valid GGUF checkpoints; report separately without WARN.
+        info_notes.append(
+            f"{total_subnormal_scales:,} finite subnormal super-block scale(s) across "
+            f"{len(subnormal_scale_detail)} tensor(s) (informational; finite)"
+        )
 
     if unknown_tensors:
         if status == "PASS":
@@ -422,6 +462,7 @@ def audit_gguf_weights(
         "status": status,
         "target": str(target_path),
         "reasons": reasons,
+        "info_notes": info_notes,
         "summary": {
             "shards": len(files),
             "tensor_count": total_tensors,
@@ -436,7 +477,11 @@ def audit_gguf_weights(
             "pos_inf_total": total_pos_inf,
             "neg_inf_total": total_neg_inf,
             "zero_scales": total_zero_scales,
+            "zero_scale_tensors": len(zero_scale_detail),
             "subnormal_scales": total_subnormal_scales,
+            "subnormal_scale_tensors": len(subnormal_scale_detail),
+            # Legacy compatibility alias for checked_quant_blocks (counts all scanned
+            # quantized super-blocks across Q/K/IQ types, not only 4-bit groups).
             "checked_4bit_groups": total_blocks_checked,
             "constant_code_groups": 0,
         },
@@ -445,4 +490,5 @@ def audit_gguf_weights(
         "unknown_tensors": unknown_tensors,
         "nonfinite_detail": nonfinite_detail,
         "zero_scale_detail": zero_scale_detail,
+        "subnormal_scale_detail": subnormal_scale_detail,
     }

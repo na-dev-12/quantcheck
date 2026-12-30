@@ -4,7 +4,7 @@ I found a loadable MLX GPTQ checkpoint containing `190,464` nonfinite scale and 
 
 `quantcheck` grew out of investigating those failures. It is a portable pre-release integrity gate for quantized language models that separates release-blocking artifact checks from non-blocking runtime diagnostics and explicit deployment memory checks.
 
-Live multi-checkpoint evaluation currently covers `Qwen/Qwen3-0.6B` (`c1899de`) on Apple Silicon (`MLX 0.33.0`, `mlx-lm 0.32.2`). Native GGUF v2/v3 scanning, single-file remote `hf://` HTTP `206` Range scanning, and OpenAI-compatible HTTP serving checks are implemented and unit-tested on synthetic/mock fixtures and remain `experimental`.
+Live multi-checkpoint evaluation currently covers `Qwen/Qwen3-0.6B` (`c1899de`) on Apple Silicon (`MLX 0.33.0`, `mlx-lm 0.32.2`), plus live single-file GGUF verification on Unsloth's `Qwen3-0.6B-UD-IQ1_M.gguf` and mradermacher's `SmolLM2-135M-Instruct.i1-IQ1_M.gguf`. Native GGUF v2/v3 scanning, single-file remote `hf://` HTTP `206` Range scanning, and OpenAI-compatible HTTP serving checks remain `experimental` until validated across larger multi-shard Hub repositories.
 
 ---
 
@@ -12,6 +12,8 @@ Live multi-checkpoint evaluation currently covers `Qwen/Qwen3-0.6B` (`c1899de`) 
 
 1. **Silent nonfinite weights & dead 4-bit groups (`quantcheck weights`):**
    Stock `mlx-lm 0.32.2` GPTQ at batch size 8 wrote a loadable `335,451,112`-byte `model.safetensors` with `95,232` NaN scales, `95,232` −Inf biases across `layers.12`, `18`, and `22` `self_attn.o_proj`, and `98,304` collapsed constant-code 4-bit groups (all containing packed nibble `0`: `95,232` with nonfinite scales/biases and `3,072` column-0 groups whose scales stayed finite while NaN error propagation collapsed every packed nibble to `0`, decoding to constant nonzero `bias`). `quantcheck gate` short-circuits before importing or running MLX in `0.25 s` warm-cache (`0.47 s` cold scan). Casting `xf` to `mx.float32` at `mlx_lm/quant/gptq.py:47` fixes the batch-8 run end-to-end (`0` nonfinite, `0` dead groups, full gate `PASS`); see [`docs/mlx-gptq-nan-patch.diff`](docs/mlx-gptq-nan-patch.diff).
+
+   **GGUF `IQ1_M` split-scale & subnormal separation (`v0.3.0`):** `IQ1_M` (ggml type `29`) splits its 16-bit FP16 super-block scale across the high nibbles of the final four little-endian 16-bit words (`ggml` layout). `quantcheck weights` now extracts and scans those split scales (`Qwen3-0.6B-UD-IQ1_M.gguf`: `2,124,800 → 3,009,536` total scales checked, `+884,736` across `90` `IQ1_M` tensors; `SmolLM2-135M-Instruct.i1-IQ1_M.gguf`: `3,393,792 → 3,487,104`, `+93,312` across `27` `IQ1_M` tensors; all `65,536` 16-bit scale patterns verified bit-for-bit against word/scalar extraction with `0` finite-vs-nonfinite mismatches against native `ggml` decode across `16,777,216` decoded values), catches a controlled NaN at block `4092` of `blk.8.attn_k.weight` (`FAIL`, exit `2`), warns instead of silently passing on any registered layout without a value check, and cleanly separates `zero_scale_detail` (exact zeros only) from `subnormal_scale_detail` (finite subnormals only).
 
 2. **Multi-token KL drift & `<think>` leakage invisible to prose perplexity (`quantcheck kl`, `quantcheck chat`):**
    On a post-quantization sequence-tuned build (`Refined-Sequence`, `1,493` edited 4-bit codes in `<think>`/`</think>` tied rows relative to `GPTQ Refined`), 512-article WikiText-103 perplexity changed by `8.1 × 10⁻⁷`. Against unquantized BF16 across `387` continuation positions (`32` prompts), mean token-level forward KL rose `8.15×` vs. its `GPTQ Refined` parent (`0.1605 → 1.3087` nats, prompt-clustered 95% CI `[1.0851, 1.6176]`; opening-token KL `10.2465`, subsequent `355` positions `0.5030`), `30/64` no-thinking streamed replies started with `<think>` (`10`) or `</think>` (`20`), `7/64` (`10.9%`) looped, and `17/32` (`53.1%`) leaked on the built-in zero-overlap prompt suite.
@@ -71,12 +73,12 @@ quantcheck runtime --model /path/to/quantized-ckpt --ref /path/to/bf16-base
 quantcheck fingerprint /path/to/quantized-ckpt --mlx-probe --compare /path/to/baseline-ckpt
 ```
 
-### Experimental adapters (unit-tested on synthetic binaries & mock HTTP servers)
+### Experimental adapters (GGUF verified on 2 public `IQ1_M` files + synthetic fixtures; remote & HTTP unit-tested on mocks)
 
-JSON outputs from these paths include `"experimental": true`. Live validation across 8B–70B+ multi-family Hugging Face repositories is pending.
+JSON outputs from these paths include `"experimental": true`. Live validation across 8B–70B+ multi-shard Hugging Face repositories is pending.
 
 ```sh
-# Native zero-copy GGUF v2/v3 super-block scale scan (Q4_0..Q8_0, Q2_K..Q8_K, IQ*)
+# Native zero-copy GGUF v2/v3 super-block scale scan (Q4_0..Q8_0, Q2_K..Q8_K, IQ* incl. IQ1_M, F16/BF16/F32/F64)
 quantcheck weights /path/to/model-Q4_K_M.gguf
 
 # Partial-download single-file remote safetensors scan via HTTP 206 Range (emits PASS_PARTIAL)
@@ -102,7 +104,7 @@ quantcheck memory run.log --baseline baseline.log --budget-mib 12600
 |---|---|---:|---:|
 | `PASS` | All four artifact gates executed and passed | `0` | `0` |
 | `PASS_PARTIAL` | Executed gates passed, but one or more gates were skipped, used unbound external traces, or ran with partial coverage (e.g. `--offline`, no `--ref`, GGUF/remote target, missing MLX) | `0` | `2` |
-| `WARN` | Non-fatal warning (e.g. unconstrained prompt mass `< 50%`, duplicate `lm_head`, KL warn band) | `0` | `2` |
+| `WARN` | Non-fatal warning (e.g. unconstrained prompt mass `< 50%`, duplicate `lm_head`, KL warn band, valid exact-zero scale, unscanned GGUF layout) | `0` | `2` |
 | `FAIL` | Blocking artifact or deployment budget failure | `2` | `2` |
 | `ERROR` / `UNSUPPORTED` | Gate execution error, incompatible tokenizers, zero scannable remote tensors, or unrecognized status (fail-closed) | `2` | `2` |
 
@@ -114,7 +116,7 @@ Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advi
 
 | Layer | Command | Status | What It Checks |
 |---|---|---|---|
-| **Artifact Gate 1** | `quantcheck weights` | Verified on local MLX safetensors; `experimental` for GGUF & remote HTTP Range | Bit-level NaN/+Inf/−Inf on float tensors & GGUF super-block scales, zero/subnormal scales, split all-zero vs. non-zero-decoded constant-code 4-bit groups (`BF16`/`F16`/`F32` scales), layout span integrity, duplicate keys, duplicate `lm_head`. Remote Range scans verify exact `Content-Range` coordinates, record whether `ETag` + total length verified object identity across requests, scope `HF_TOKEN` to trusted HF HTTPS hosts with cross-origin auth stripping, refuse HTTP `200`, and emit `PASS_PARTIAL` (or `UNSUPPORTED` if 0 float tensors exist). |
+| **Artifact Gate 1** | `quantcheck weights` | Verified on local MLX safetensors & 2 public `IQ1_M` GGUFs; `experimental` for general GGUF & remote HTTP Range | Bit-level NaN/+Inf/−Inf on float tensors (`F16`/`BF16`/`F32`/`F64`) & GGUF super-block scales (including split-scale `IQ1_M`), separated exact-zero (`zero_scale_detail`) vs. finite subnormal (`subnormal_scale_detail`) tracking, unscanned GGUF layout warnings, split all-zero vs. non-zero-decoded constant-code 4-bit groups (`BF16`/`F16`/`F32` scales), layout span integrity, duplicate keys, duplicate `lm_head`. Remote Range scans verify exact `Content-Range` coordinates, record whether `ETag` + total length verified object identity across requests, scope `HF_TOKEN` to trusted HF HTTPS hosts with cross-origin auth stripping, refuse HTTP `200`, and emit `PASS_PARTIAL` (or `UNSUPPORTED` if 0 float tensors exist). |
 | **Artifact Gate 2** | `quantcheck kl` | Verified on `Qwen3-0.6B` MLX | Token-level forward $D_{\text{KL}}(P_{\text{ref}} \| Q_{\text{cand}})$ on greedy BF16 continuations with prompt-clustered 95% bootstrap CI, separate opening vs. subsequent summaries, tokenizer/vocab compatibility check, and strict RFC 8259 JSON (`allow_nan=False`). Thresholds outside `sub_2b` are unvalidated heuristics overrideable via `--max-mean-kl`. |
 | **Artifact Gate 3** | `quantcheck order` | Verified on `Qwen3-0.6B` MLX & traces; `experimental` on OpenAI HTTP | Paired forward/reversed MCQ accuracy, 95% Wilson CIs, `< 50%` median letter-mass `UNCONSTRAINED_TAIL_NOISE` check, tie bounds (`first`/`last`/`unique`), and BF16-relative exact McNemar deltas. |
 | **Artifact Gate 4** | `quantcheck chat` | Verified on `Qwen3-0.6B` MLX & traces; `experimental` on OpenAI HTTP | Dynamically discovered control/reasoning/tool tokens (`added_tokens_decoder`), `enable_thinking=False` leak rate + 95% Wilson CI, EOS stop count, and 3× repeating n-gram loops. |
@@ -127,7 +129,8 @@ Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advi
 
 - Live multi-checkpoint validation covers one model family and size (`Qwen/Qwen3-0.6B` on Apple M5 Max), supplemented by H200 and DGX Spark GB10 kernel sweeps and `Qwen4-35B-A3B` `llama.cpp` memory logs.
 - Scale-tier KL thresholds for `2B–14B` and `14B+` are unvalidated heuristic defaults until multi-scale Hub calibration runs; pass `--max-mean-kl` for explicit policy control.
-- Remote `hf://` scanning inspects a single safetensors file per call (default `model.safetensors`; multi-shard `model.safetensors.index.json` traversal is planned for v0.3) and reads ~11.1% of bytes on a real group-64 checkpoint (scales + biases before norms/headers; `<5%` on the synthetic 256 KB unit-test fixture).
+- GGUF scale scanning checks super-block scales (`d`, and `dmin` where present) plus unquantized float tensors (`F16`/`BF16`/`F32`/`F64`). For `IQ1_M`, that covers the 16-bit FP16 scale out of 448 bits per block (matching `ggml_validate_row_data` finiteness checks); compare file SHA-256 digests to catch arbitrary payload drift. In GGUF JSON output, `checked_quant_blocks` is the canonical super-block counter; `checked_4bit_groups` is retained as a legacy alias of `checked_quant_blocks` and does not imply 4-bit weights or value-bit checks. Finite GGUF FP16/F32 subnormal scales are recorded in `subnormal_scale_detail` and `info_notes` without triggering `WARN` (unlike safetensors BF16/group scales, `llama.cpp` K/IQ super-block FP16 scales are pre-divided by sub-block multipliers and routinely fall below the FP16 normal floor of `6.1e-5` on valid checkpoints), whereas exact-zero super-block scales emit `WARN` (`exit 0` by default; `exit 2` under `--strict` or `--fail-on-zero-scales`, even when `ggml` accepts a valid zero block). Big-endian hosts and multi-shard split GGUF models are untested.
+- Remote `hf://` scanning inspects a single safetensors file per call (default `model.safetensors`; multi-shard `model.safetensors.index.json` traversal is planned for a future release) and reads ~11.1% of bytes on a real group-64 checkpoint (scales + biases before norms/headers; `<5%` on the synthetic 256 KB unit-test fixture).
 - Passing `quantcheck` is a pre-upload integrity check, not a substitute for full generative coding, math, or long-context evaluation.
 
 ---
@@ -139,7 +142,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-`48/48` tests pass on Apple Silicon (`[mlx,dev]`); `46 passed, 2 skipped` run in portable NumPy-only Linux CI across Python 3.10, 3.11, and 3.12, plus an isolated wheel build and non-checkout install test.
+`58/58` tests pass on Apple Silicon (`[mlx,dev]`); `56 passed, 2 skipped` run in portable NumPy-only Linux CI across Python 3.10, 3.11, and 3.12, plus an isolated wheel build and non-checkout install test.
 
 ## License
 

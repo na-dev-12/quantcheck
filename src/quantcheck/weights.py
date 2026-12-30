@@ -274,6 +274,7 @@ def audit_weights(
     dtype_counts: dict[str, int] = {}
     nonfinite_tensors: dict[str, dict[str, int]] = {}
     zero_scale_tensors: dict[str, dict[str, int]] = {}
+    subnormal_scale_tensors: dict[str, dict[str, int]] = {}
     constant_group_tensors: dict[str, dict[str, int]] = {}
     tensor_hashes: dict[str, str] = {}
     shard_summaries: list[dict[str, Any]] = []
@@ -350,13 +351,17 @@ def audit_weights(
                 if is_scale:
                     n_elem = math.prod(spec["shape"])
                     total_scale_elements += n_elem
-                    if stats["zero"] > 0 or stats["subnormal"] > 0:
+                    if stats["zero"] > 0:
                         zero_scale_tensors[name] = {
                             "zero": stats["zero"],
-                            "subnormal": stats["subnormal"],
                             "size": n_elem,
                         }
                         total_zero_scales += stats["zero"]
+                    if stats["subnormal"] > 0:
+                        subnormal_scale_tensors[name] = {
+                            "subnormal": stats["subnormal"],
+                            "size": n_elem,
+                        }
                         total_subnormal_scales += stats["subnormal"]
 
             if dtype == "U32" and name.endswith(".weight"):
@@ -450,7 +455,7 @@ def audit_weights(
         if status == "PASS":
             status = "WARN"
         reasons.append(
-            f"{total_subnormal_scales:,} subnormal scale(s) across {len(zero_scale_tensors)} tensor(s)"
+            f"{total_subnormal_scales:,} subnormal scale(s) across {len(subnormal_scale_tensors)} tensor(s)"
         )
 
     nz_ratio = (total_nonzero_constant_groups / total_checked_groups) if total_checked_groups else 0.0
@@ -493,7 +498,9 @@ def audit_weights(
             "neg_inf_total": total_neg_inf,
             "scale_elements": total_scale_elements,
             "zero_scales": total_zero_scales,
+            "zero_scale_tensors": len(zero_scale_tensors),
             "subnormal_scales": total_subnormal_scales,
+            "subnormal_scale_tensors": len(subnormal_scale_tensors),
             "checked_4bit_groups": total_checked_groups,
             "constant_code_groups": total_nonzero_constant_groups + total_all_zero_groups,
             "nonzero_constant_groups": total_nonzero_constant_groups,
@@ -506,6 +513,7 @@ def audit_weights(
         "layout_errors": layout_errors,
         "nonfinite_detail": nonfinite_tensors,
         "zero_scale_detail": zero_scale_tensors,
+        "subnormal_scale_detail": subnormal_scale_tensors,
         "constant_group_detail": constant_group_tensors,
     }
     if per_tensor_hashes:

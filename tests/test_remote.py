@@ -317,3 +317,34 @@ def test_remote_cross_origin_redirect_strips_auth_and_unknown_total_unverified()
         redir_srv.server_close()
         target_srv.shutdown()
         target_srv.server_close()
+
+
+def test_remote_separates_zero_and_subnormal_scale_tensor_counts() -> None:
+    s_zero = np.array([[0x0000], [0x3F80]], dtype="<u2")
+    s_sub = np.array([[0x0001], [0x3F80]], dtype="<u2")
+    payload = bytearray()
+    header: dict[str, object] = {}
+    for name, raw in (("a.scales", s_zero.tobytes()), ("b.scales", s_sub.tobytes())):
+        lo = len(payload)
+        payload.extend(raw)
+        header[name] = {"dtype": "BF16", "shape": [2, 1], "data_offsets": [lo, len(payload)]}
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    blob = struct.pack("<Q", len(hb)) + hb + bytes(payload)
+
+    _RangeHandler.files = {"/split.safetensors": blob}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = audit_remote_safetensors(f"http://127.0.0.1:{port}/split.safetensors")
+        assert res["status"] == "WARN"
+        assert res["summary"]["zero_scale_tensors"] == 1
+        assert res["summary"]["subnormal_scale_tensors"] == 1
+        assert list(res["zero_scale_detail"]) == ["a.scales"]
+        assert list(res["subnormal_scale_detail"]) == ["b.scales"]
+        assert any("1 exact-zero scale(s) across 1 remote tensor(s)" in r for r in res["reasons"])
+        assert any("1 subnormal scale(s) across 1 remote tensor(s)" in r for r in res["reasons"])
+    finally:
+        server.shutdown()
+        server.server_close()

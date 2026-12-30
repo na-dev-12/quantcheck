@@ -16,12 +16,17 @@ def _pack_gguf_str(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
-def _write_synthetic_gguf(path: Path, tensors: list[tuple[str, list[int], int, bytes]], arch: str = "qwen3") -> None:
-    """Write a valid GGUF v3 binary file with metadata and aligned tensor payloads."""
+def _write_synthetic_gguf(
+    path: Path,
+    tensors: list[tuple[str, list[int], int, bytes]],
+    arch: str = "qwen3",
+    version: int = 3,
+) -> None:
+    """Write a valid GGUF v2/v3 binary file with metadata and aligned tensor payloads."""
     buf = bytearray()
     buf.extend(b"GGUF")
-    # version=3, n_tensors, n_kv=2
-    buf.extend(struct.pack("<IQQ", 3, len(tensors), 2))
+    # version (2 or 3), n_tensors, n_kv=2
+    buf.extend(struct.pack("<IQQ", version, len(tensors), 2))
     # KV 1: general.architecture (type 8 = STRING)
     buf.extend(_pack_gguf_str("general.architecture"))
     buf.extend(struct.pack("<I", 8))
@@ -167,15 +172,27 @@ def test_iq1_m_split_scale(tmp_path: Path) -> None:
     clean = scan(0x1F17, 0xBC00)
     assert clean["status"] == "PASS"
     assert clean["summary"]["checked_quant_blocks"] == clean["summary"]["scale_elements"] == 2
+    assert clean["summary"]["zero_scale_tensors"] == 0
+    assert clean["summary"]["subnormal_scale_tensors"] == 0
     assert scan(0x8000)["status"] == "WARN"
     assert scan(0x0000, strict_zero=True)["status"] == "FAIL"
+
     bad = scan(0x1F17, 0x7F17, 0x7C10, 0x7C00, 0xFC00, 0x0010, 0x8000)
     assert bad["status"] == "FAIL"
     assert bad["nonfinite_detail"][name] == {
-        "nonfinite": 4, "nan": 2, "pos_inf": 1, "neg_inf": 1, "size": 7, "ggml_type": "IQ1_M",
+        "nonfinite": 4,
+        "nan": 2,
+        "pos_inf": 1,
+        "neg_inf": 1,
+        "size": 7,
+        "ggml_type": "IQ1_M",
     }
-    assert bad["zero_scale_detail"][name] == {"zero": 1, "subnormal": 1, "size": 7, "ggml_type": "IQ1_M"}
+    assert bad["zero_scale_detail"][name] == {"zero": 1, "size": 7, "ggml_type": "IQ1_M"}
+    assert bad["subnormal_scale_detail"][name] == {"subnormal": 1, "size": 7, "ggml_type": "IQ1_M"}
+    assert bad["summary"]["zero_scales"] == 1
+    assert bad["summary"]["zero_scale_tensors"] == 1
     assert bad["summary"]["subnormal_scales"] == 1
+    assert bad["summary"]["subnormal_scale_tensors"] == 1
     assert bad["summary"]["scale_elements"] == bad["summary"]["checked_quant_blocks"] == 7
 
 
@@ -196,15 +213,18 @@ def test_iq1_m_across_chunk_boundary(tmp_path: Path, monkeypatch) -> None:
     from quantcheck import gguf
 
     monkeypatch.setattr(gguf, "_BLOCK_CHUNK", 2)
-    path = tmp_path / "two_chunks.gguf"
-    # The second and third scales straddle the chunk boundary.
+    # Three 56-byte blocks (168-byte payload): second and third straddle the chunk boundary.
     payload = b"".join(_iq1_m_block(bits) for bits in (0x3C00, 0x7C00, 0xFC00))
-    _write_synthetic_gguf(path, [("x", [256, 3], 29, payload)])
-    report = audit_gguf_weights(path)
-    assert report["status"] == "FAIL"
-    counts = report["summary"]
-    assert counts["checked_quant_blocks"] == counts["scale_elements"] == 3
-    assert counts["pos_inf_total"] == counts["neg_inf_total"] == 1
+    assert len(payload) == 168
+    for version in (2, 3):
+        path = tmp_path / f"two_chunks_v{version}.gguf"
+        _write_synthetic_gguf(path, [("x", [256, 3], 29, payload)], version=version)
+        report = audit_gguf_weights(path)
+        assert report["status"] == "FAIL"
+        assert report["shards"][0]["gguf_version"] == version
+        counts = report["summary"]
+        assert counts["checked_quant_blocks"] == counts["scale_elements"] == 3
+        assert counts["pos_inf_total"] == counts["neg_inf_total"] == 1
 
 
 def test_known_layout_without_a_value_check_warns(tmp_path: Path, monkeypatch) -> None:
@@ -212,12 +232,168 @@ def test_known_layout_without_a_value_check_warns(tmp_path: Path, monkeypatch) -
 
     monkeypatch.setitem(GGML_TYPES, 999, ("TEST_ONLY", 32, 18, ()))
     path = tmp_path / "unscanned.gguf"
-    _write_synthetic_gguf(path, [
-        ("bf16", [1], 30, struct.pack("<H", 0x3F80)),
-        ("f64", [1], 28, struct.pack("<d", 1.0)),
-        ("x", [32], 999, bytes(18)),
-    ])
+    _write_synthetic_gguf(
+        path,
+        [
+            ("bf16", [1], 30, struct.pack("<H", 0x3F80)),
+            ("f64", [1], 28, struct.pack("<d", 1.0)),
+            ("x", [32], 999, bytes(18)),
+        ],
+    )
     report = audit_gguf_weights(path)
     assert report["status"] == "WARN"
     assert report["summary"]["unknown_tensor_count"] == 1
     assert report["unknown_tensors"][0]["ggml_type"] == 999
+
+
+def test_gguf_bf16_and_f64_clean_and_nonfinite(tmp_path: Path) -> None:
+    from quantcheck.cli import main
+
+    clean_path = tmp_path / "scalars_clean.gguf"
+    _write_synthetic_gguf(
+        clean_path,
+        [
+            ("bf16", [2], 30, struct.pack("<2H", 0x3F80, 0xBF80)),
+            ("f64", [2], 28, struct.pack("<2d", 1.0, -2.5)),
+        ],
+    )
+    res_clean = audit_gguf_weights(clean_path)
+    assert res_clean["status"] == "PASS"
+    assert res_clean["summary"]["unknown_tensor_count"] == 0
+    assert main(["weights", str(clean_path), "--strict"]) == 0
+
+    bf16_nan = tmp_path / "bf16_nan.gguf"
+    _write_synthetic_gguf(
+        bf16_nan,
+        [
+            ("bf16", [2], 30, struct.pack("<2H", 0x3F80, 0x7FC0)),
+            ("f64", [1], 28, struct.pack("<d", 1.0)),
+        ],
+    )
+    res_bf16 = audit_gguf_weights(bf16_nan)
+    assert res_bf16["status"] == "FAIL"
+    assert res_bf16["summary"]["unknown_tensor_count"] == 0
+    assert res_bf16["summary"]["nan_total"] == 1
+    assert main(["weights", str(bf16_nan), "--strict"]) == 2
+
+    f64_ninf = tmp_path / "f64_ninf.gguf"
+    _write_synthetic_gguf(
+        f64_ninf,
+        [
+            ("bf16", [1], 30, struct.pack("<H", 0x3F80)),
+            ("f64", [2], 28, struct.pack("<2d", 1.0, float("-inf"))),
+        ],
+    )
+    res_f64 = audit_gguf_weights(f64_ninf)
+    assert res_f64["status"] == "FAIL"
+    assert res_f64["summary"]["unknown_tensor_count"] == 0
+    assert res_f64["summary"]["neg_inf_total"] == 1
+    assert main(["weights", str(f64_ninf), "--strict"]) == 2
+
+
+def test_gguf_subnormal_separated_from_zero_scale_warning(tmp_path: Path) -> None:
+    from quantcheck.cli import main
+
+    # Eight tensors containing ONLY finite FP16 subnormal scales (0x0001) — valid in GGUF.
+    sub_block_iq2 = bytearray(66)
+    struct.pack_into("<H", sub_block_iq2, 0, 0x0001)
+    sub_tensors = [(f"blk.{i}.attn_q.weight", [256], 16, bytes(sub_block_iq2)) for i in range(8)]
+
+    clean_path = tmp_path / "subnormals_only.gguf"
+    _write_synthetic_gguf(clean_path, sub_tensors)
+    clean = audit_gguf_weights(clean_path)
+    assert clean["status"] == "PASS"
+    assert clean["reasons"] == []
+    assert clean["summary"]["zero_scales"] == 0
+    assert clean["summary"]["zero_scale_tensors"] == 0
+    assert clean["zero_scale_detail"] == {}
+    assert clean["summary"]["subnormal_scales"] == 8
+    assert clean["summary"]["subnormal_scale_tensors"] == 8
+    assert len(clean["subnormal_scale_detail"]) == 8
+    assert any("8 tensor(s)" in note for note in clean["info_notes"])
+    assert main(["weights", str(clean_path), "--strict"]) == 0
+
+    # Add one IQ1_M tensor with a single exact-zero scale (0x0000): warning must count ONLY 1 tensor, not 9.
+    zero_path = tmp_path / "one_zero_eight_subnormals.gguf"
+    _write_synthetic_gguf(
+        zero_path,
+        sub_tensors + [("blk.8.attn_k.weight", [256], 29, _iq1_m_block(0x0000))],
+    )
+    warn = audit_gguf_weights(zero_path)
+    assert warn["status"] == "WARN"
+    assert warn["summary"]["zero_scales"] == 1
+    assert warn["summary"]["zero_scale_tensors"] == 1
+    assert list(warn["zero_scale_detail"]) == ["blk.8.attn_k.weight"]
+    assert warn["zero_scale_detail"]["blk.8.attn_k.weight"] == {"zero": 1, "size": 1, "ggml_type": "IQ1_M"}
+    assert warn["summary"]["subnormal_scales"] == 8
+    assert warn["summary"]["subnormal_scale_tensors"] == 8
+    assert "blk.8.attn_k.weight" not in warn["subnormal_scale_detail"]
+    assert any("1 exact-zero super-block scale(s) across 1 tensor(s)" in r for r in warn["reasons"])
+    # Ordinary weights command exits 0 on WARN; --strict and --fail-on-zero-scales exit 2.
+    assert main(["weights", str(zero_path)]) == 0
+    assert main(["weights", str(zero_path), "--strict"]) == 2
+    assert main(["weights", str(zero_path), "--fail-on-zero-scales"]) == 2
+
+
+def test_gguf_q8_k_subnormal_separated_from_zero(tmp_path: Path) -> None:
+    sub_pos = bytearray(292)
+    struct.pack_into("<f", sub_pos, 0, 1e-40)   # positive finite F32 subnormal
+    sub_neg = bytearray(292)
+    struct.pack_into("<f", sub_neg, 0, -1e-40)  # negative finite F32 subnormal
+    zero_pos = bytearray(292)
+    struct.pack_into("<f", zero_pos, 0, 0.0)
+    zero_neg = bytearray(292)
+    struct.pack_into("<f", zero_neg, 0, -0.0)
+
+    path = tmp_path / "q8k_sub_zero.gguf"
+    _write_synthetic_gguf(
+        path,
+        [
+            ("blk.0.ffn_down.weight", [256, 2], 15, bytes(sub_pos) + bytes(sub_neg)),
+            ("blk.1.ffn_down.weight", [256, 2], 15, bytes(zero_pos) + bytes(zero_neg)),
+        ],
+    )
+    res = audit_gguf_weights(path)
+    assert res["status"] == "WARN"
+    assert res["summary"]["zero_scales"] == 2
+    assert res["summary"]["zero_scale_tensors"] == 1
+    assert res["summary"]["subnormal_scales"] == 2
+    assert res["summary"]["subnormal_scale_tensors"] == 1
+    assert list(res["zero_scale_detail"]) == ["blk.1.ffn_down.weight"]
+    assert list(res["subnormal_scale_detail"]) == ["blk.0.ffn_down.weight"]
+    assert any("2 exact-zero super-block scale(s) across 1 tensor(s)" in r for r in res["reasons"])
+
+
+def test_gguf_q4_k_two_field_and_invalid_alignment_and_empty_iq1_m(tmp_path: Path) -> None:
+    import pytest
+
+    # Q4_K (d and dmin): tensor 0 has subnormal dmin only, tensor 1 has exact-zero dmin only.
+    sub_q4k = bytes(_make_q4_k_blocks(1, d_u16=0x3C00, dmin_u16=0x0001))
+    zero_q4k = bytes(_make_q4_k_blocks(1, d_u16=0x3C00, dmin_u16=0x0000))
+    p_q4k = tmp_path / "q4k_split.gguf"
+    _write_synthetic_gguf(
+        p_q4k,
+        [
+            ("blk.0.ffn_up.weight", [256], 12, sub_q4k),
+            ("blk.1.ffn_up.weight", [256], 12, zero_q4k),
+            ("blk.empty.weight", [256, 0], 29, b""),
+        ],
+    )
+    res = audit_gguf_weights(p_q4k)
+    assert res["status"] == "WARN"
+    assert res["summary"]["zero_scales"] == 1
+    assert res["summary"]["zero_scale_tensors"] == 1
+    assert res["summary"]["subnormal_scales"] == 1
+    assert res["summary"]["subnormal_scale_tensors"] == 1
+    assert list(res["zero_scale_detail"]) == ["blk.1.ffn_up.weight"]
+    assert list(res["subnormal_scale_detail"]) == ["blk.0.ffn_up.weight"]
+
+    # Invalid general.alignment = 0 must fail cleanly with ValueError (not ZeroDivisionError).
+    bad_align = tmp_path / "bad_align.gguf"
+    buf = bytearray(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, 0, 1))
+    buf.extend(_pack_gguf_str("general.alignment"))
+    buf.extend(struct.pack("<II", 4, 0))
+    bad_align.write_bytes(bytes(buf))
+    with pytest.raises(ValueError, match="invalid GGUF alignment"):
+        audit_gguf_weights(bad_align)

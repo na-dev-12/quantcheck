@@ -139,3 +139,25 @@ def test_f16_scales_split_all_zero_from_nonzero_dead_groups(tmp_path: Path) -> N
     assert res["summary"]["all_zero_groups"] == 1
     assert res["summary"]["nonzero_constant_groups"] == 1
 
+
+def test_safetensors_separates_zero_and_subnormal_scale_tensor_counts(tmp_path: Path) -> None:
+    s_zero = np.array([[0x0000], [0x3F80]], dtype="<u2")
+    s_sub = np.array([[0x0001], [0x3F80]], dtype="<u2")
+    _write_safetensors(
+        tmp_path / "model.safetensors",
+        {
+            "a.scales": ("BF16", [2, 1], s_zero.tobytes()),
+            "b.scales": ("BF16", [2, 1], s_sub.tobytes()),
+        },
+    )
+    res = audit_weights(tmp_path)
+    assert res["status"] == "WARN"
+    assert res["summary"]["zero_scales"] == 1
+    assert res["summary"]["zero_scale_tensors"] == 1
+    assert res["summary"]["subnormal_scales"] == 1
+    assert res["summary"]["subnormal_scale_tensors"] == 1
+    assert list(res["zero_scale_detail"]) == ["a.scales"]
+    assert list(res["subnormal_scale_detail"]) == ["b.scales"]
+    assert any("1 exact-zero scale(s) across 1 tensor(s)" in r for r in res["reasons"])
+    assert any("1 subnormal scale(s) across 1 tensor(s)" in r for r in res["reasons"])
+
