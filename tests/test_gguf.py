@@ -397,3 +397,145 @@ def test_gguf_q4_k_two_field_and_invalid_alignment_and_empty_iq1_m(tmp_path: Pat
     bad_align.write_bytes(bytes(buf))
     with pytest.raises(ValueError, match="invalid GGUF alignment"):
         audit_gguf_weights(bad_align)
+
+
+def test_gguf_modern_formats_tq_q1_q2_mxfp4_nvfp4_f8_and_integers(tmp_path: Path) -> None:
+    from quantcheck.gate import render_markdown_scorecard, run_release_gate
+    from quantcheck.gguf import _scan_f8_e4m3_u8, _scan_mxfp4_e8m0_u8, _scan_nvfp4_ue4m3_u8
+
+    # Exhaustive 256-byte bit-pattern checks for F8_E4M3, MXFP4 E8M0, and NVFP4 UE4M3
+    all_u8 = np.arange(256, dtype=np.uint8)
+    assert _scan_f8_e4m3_u8(all_u8) == {"nan": 2, "pos_inf": 0, "neg_inf": 0, "nonfinite": 2, "zero": 2, "subnormal": 14}
+    assert _scan_mxfp4_e8m0_u8(all_u8) == {"nan": 1, "pos_inf": 0, "neg_inf": 0, "nonfinite": 1, "zero": 0, "subnormal": 2}
+    assert _scan_nvfp4_ue4m3_u8(all_u8) == {
+        "nan": 2,
+        "pos_inf": 0,
+        "neg_inf": 0,
+        "nonfinite": 2,
+        "invalid_sign": 127,
+        "zero": 1,
+        "subnormal": 7,
+    }
+
+    def make_tail_fp16_block(blk_bytes: int, d_off: int, d_u16: int) -> bytes:
+        b = bytearray(blk_bytes)
+        struct.pack_into("<H", b, d_off, d_u16)
+        return bytes(b)
+
+    def make_mxfp4_block(e: int) -> bytes:
+        return bytes([e]) + bytes([0x21] * 16)
+
+    def make_nvfp4_block(scales: tuple[int, int, int, int]) -> bytes:
+        return bytes(scales) + bytes([0x34] * 32)
+
+    # Clean file combining TQ1_0, TQ2_0, PTQ1_0, Q1_0, Q2_0, MXFP4, NVFP4, F8_E4M3, and I8/I16/I32/I64
+    clean_path = tmp_path / "modern_clean.gguf"
+    _write_synthetic_gguf(
+        clean_path,
+        [
+            ("tq1.weight", [256], 34, make_tail_fp16_block(54, 52, 0x3C00)),
+            ("tq2.weight", [256], 35, make_tail_fp16_block(66, 64, 0x3C00)),
+            ("ptq1.weight", [128], 143, make_tail_fp16_block(28, 26, 0x3C00)),
+            ("q1.weight", [128], 41, make_tail_fp16_block(18, 0, 0x3C00)),
+            ("q2.weight", [64], 42, make_tail_fp16_block(18, 0, 0x3C00)),
+            ("mxfp4.weight", [32, 2], 39, make_mxfp4_block(0x7F) + make_mxfp4_block(0x01)),  # 0x01 subnormal = info only
+            ("nvfp4.weight", [64], 40, make_nvfp4_block((0x38, 0x7E, 0x08, 0x01))),          # 0x01 subnormal = info only
+            ("fp8.weight", [4], 43, bytes([0x38, 0x7E, 0xFE, 0x00])),
+            ("i8.meta", [4], 24, bytes([1, 2, 3, 4])),
+            ("i16.meta", [2], 25, struct.pack("<2h", -1, 2)),
+            ("i32.meta", [2], 26, struct.pack("<2i", -10, 20)),
+            ("i64.meta", [1], 27, struct.pack("<q", 42)),
+        ],
+    )
+    res_clean = audit_gguf_weights(clean_path)
+    assert res_clean["status"] == "PASS"
+    assert res_clean["summary"]["unknown_tensor_count"] == 0
+    assert res_clean["summary"]["nonfinite_total"] == 0
+    assert res_clean["summary"]["invalid_scales"] == 0
+    assert res_clean["summary"]["checked_quant_blocks"] == 8
+    assert res_clean["summary"]["scale_elements"] == 11  # 5 FP16 + 2 MXFP4 + 4 NVFP4
+    assert res_clean["summary"]["subnormal_scales"] == 2
+
+    # Planted corruptions: NaN in TQ1_0, TQ2_0, PTQ1_0, Q1_0, Q2_0, MXFP4 (0xFF), F8_E4M3 (0x7F),
+    # and NVFP4 (0x7F NaN + 0x80 invalid sign bit + 0x81 invalid sign bit + 0x00 zero scale).
+    bad_path = tmp_path / "modern_corrupt.gguf"
+    _write_synthetic_gguf(
+        bad_path,
+        [
+            ("tq1.weight", [256], 34, make_tail_fp16_block(54, 52, 0x7E00)),
+            ("tq2.weight", [256], 35, make_tail_fp16_block(66, 64, 0x7C00)),
+            ("ptq1.weight", [128], 143, make_tail_fp16_block(28, 26, 0xFC00)),
+            ("q1.weight", [128], 41, make_tail_fp16_block(18, 0, 0x7E00)),
+            ("q2.weight", [64], 42, make_tail_fp16_block(18, 0, 0x7E00)),
+            ("mxfp4.weight", [32], 39, make_mxfp4_block(0xFF)),
+            ("nvfp4.weight", [64], 40, make_nvfp4_block((0x7F, 0x80, 0x81, 0x00))),
+            ("fp8.weight", [2], 43, bytes([0x7F, 0x38])),
+        ],
+    )
+    res_bad = audit_gguf_weights(bad_path)
+    assert res_bad["status"] == "FAIL"
+    assert res_bad["summary"]["nonfinite_total"] == 8
+    assert res_bad["summary"]["nan_total"] == 6
+    assert res_bad["summary"]["pos_inf_total"] == 1
+    assert res_bad["summary"]["neg_inf_total"] == 1
+    assert res_bad["summary"]["invalid_scales"] == 2
+    assert res_bad["summary"]["invalid_scale_tensors"] == 1
+    assert res_bad["invalid_scale_detail"]["nvfp4.weight"] == {
+        "invalid_sign_scales": 2,
+        "size": 4,
+        "ggml_type": "NVFP4",
+    }
+    assert res_bad["summary"]["zero_scales"] == 1
+
+    # NVFP4 sign-bit corruption ALONE (0 NaNs) must still FAIL and appear in gate Markdown scorecard
+    sign_only = tmp_path / "nvfp4_sign_only.gguf"
+    _write_synthetic_gguf(sign_only, [("nvfp4.weight", [64], 40, make_nvfp4_block((0x38, 0x90, 0x38, 0x38)))])
+    rep = run_release_gate(sign_only, live_mlx=False)
+    assert rep["overall_status"] == "FAIL"
+    md = render_markdown_scorecard(rep)
+    assert "1 invalid scales" in md
+
+
+def test_gguf_multi_shard_duplicate_tensor_name_does_not_overwrite_detail(tmp_path: Path) -> None:
+    d = tmp_path / "two_gguf"
+    d.mkdir()
+    _write_synthetic_gguf(d / "a.gguf", [("dup.weight", [32], 39, bytes([0xFF]) + bytes(16))])
+    _write_synthetic_gguf(d / "b.gguf", [("dup.weight", [32], 39, bytes([0xFF]) + bytes(16))])
+    res = audit_gguf_weights(d)
+    assert res["status"] == "FAIL"
+    assert res["summary"]["nonfinite_total"] == 2
+    assert res["summary"]["nonfinite_tensors"] == 2
+    assert set(res["nonfinite_detail"]) == {"dup.weight", "b.gguf:dup.weight"}
+
+
+def test_gguf_modern_chunk_boundary_empty_and_three_duplicates(tmp_path: Path, monkeypatch) -> None:
+    from quantcheck import gguf
+
+    monkeypatch.setattr(gguf, "_BLOCK_CHUNK", 1)
+    # 3 blocks crossing _BLOCK_CHUNK=1, empty tensors for MXFP4/NVFP4/F8_E4M3/TQ1_0,
+    # plus 3 duplicate tensor names within a single malformed shard (consistent keys across detail dicts).
+    mxfp4_3 = (bytes([0x7F]) + bytes(16)) + (bytes([0xFF]) + bytes(16)) + (bytes([0x00]) + bytes(16))
+    nvfp4_2 = (bytes([0x38, 0x38, 0x38, 0x38]) + bytes(32)) + (bytes([0x7F, 0x80, 0x00, 0x01]) + bytes(32))
+    fp8_5 = bytes([0x38, 0x38, 0x38, 0x38, 0xFF])  # 5 > elem_chunk=4
+    p = tmp_path / "chunk_dup.gguf"
+    _write_synthetic_gguf(
+        p,
+        [
+            ("dup.w", [32, 3], 39, mxfp4_3),
+            ("dup.w", [64, 2], 40, nvfp4_2),
+            ("dup.w", [5], 43, fp8_5),
+            ("empty.mxfp4", [32, 0], 39, b""),
+            ("empty.nvfp4", [64, 0], 40, b""),
+            ("empty.fp8", [0], 43, b""),
+            ("empty.tq1", [256, 0], 34, b""),
+        ],
+    )
+    res = audit_gguf_weights(p)
+    assert res["status"] == "FAIL"
+    assert res["summary"]["nonfinite_total"] == 3
+    assert res["summary"]["nonfinite_tensors"] == 3
+    assert set(res["nonfinite_detail"]) == {"dup.w", "chunk_dup.gguf:dup.w", "chunk_dup.gguf:dup.w#2"}
+    # The 2nd duplicate ("chunk_dup.gguf:dup.w") must use the exact same key in invalid/zero/subnormal detail dicts!
+    assert list(res["invalid_scale_detail"]) == ["chunk_dup.gguf:dup.w"]
+    assert list(res["zero_scale_detail"]) == ["chunk_dup.gguf:dup.w"]
+    assert set(res["subnormal_scale_detail"]) == {"dup.w", "chunk_dup.gguf:dup.w"}

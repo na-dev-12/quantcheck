@@ -331,8 +331,11 @@ runs:
             details.append(f"format={fmt}")
         if cmd == "weights" and summary:
             nf = summary.get("nonfinite_total", 0)
+            inv = summary.get("invalid_scales", 0)
             zs = summary.get("zero_scales", 0)
             details.append(f"nonfinite={nf:,}")
+            if inv:
+                details.append(f"invalid_scales={inv:,}")
             details.append(f"zero_scales={zs:,}")
             if "checked_quant_blocks" in summary:
                 qb = summary["checked_quant_blocks"]

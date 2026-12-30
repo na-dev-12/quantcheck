@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantcheck"
-version = "0.4.0"
+version = "0.5.0"
 description = "Pre-release integrity gate for quantized LLMs: catches nonfinite GPTQ scales, multi-token KL drift, <think> mode leaks, and order collapse."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,7 +38,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://na-dev-12.github.io"
+Homepage = "https://nabilazim.com"
 Repository = "https://github.com/na-dev-12/quantcheck"
 Issues = "https://github.com/na-dev-12/quantcheck/issues"
 

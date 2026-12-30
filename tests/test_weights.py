@@ -161,3 +161,93 @@ def test_safetensors_separates_zero_and_subnormal_scale_tensor_counts(tmp_path: 
     assert any("1 exact-zero scale(s) across 1 tensor(s)" in r for r in res["reasons"])
     assert any("1 subnormal scale(s) across 1 tensor(s)" in r for r in res["reasons"])
 
+
+def test_safetensors_fp8_e4m3_e5m2_e8m0_exhaustive_bit_patterns(tmp_path: Path) -> None:
+    from quantcheck.weights import _scan_float_bytes
+
+    all_bytes = np.arange(256, dtype=np.uint8)
+
+    # OCP FP8 E4M3FN: 2 NaNs (0x7F, 0xFF), 0 Infs, 2 zeros (0x00, 0x80), 14 subnormals (0x01..0x07, 0x81..0x87)
+    st_e4m3 = _scan_float_bytes(all_bytes, "F8_E4M3", is_scale=True)
+    assert st_e4m3 == {"nan": 2, "pos_inf": 0, "neg_inf": 0, "nonfinite": 2, "zero": 2, "subnormal": 14}
+
+    # OCP/IEEE FP8 E5M2: 6 NaNs (0x7D..0x7F, 0xFD..0xFF), 1 +Inf (0x7C), 1 -Inf (0xFC), 2 zeros, 6 subnormals
+    st_e5m2 = _scan_float_bytes(all_bytes, "F8_E5M2", is_scale=True)
+    assert st_e5m2 == {"nan": 6, "pos_inf": 1, "neg_inf": 1, "nonfinite": 8, "zero": 2, "subnormal": 6}
+
+    # OCP MX E8M0: 1 NaN (0xFF), 0 Infs, 0 zeros, 1 subnormal (0x00 = 2^-127)
+    st_e8m0 = _scan_float_bytes(all_bytes, "F8_E8M0", is_scale=True)
+    assert st_e8m0 == {"nan": 1, "pos_inf": 0, "neg_inf": 0, "nonfinite": 1, "zero": 0, "subnormal": 1}
+
+    # Clean FP8 checkpoint including max finite E4M3FN (+448 = 0x7E, -448 = 0xFE) must PASS
+    clean_dir = tmp_path / "clean_fp8"
+    clean_dir.mkdir()
+    _write_safetensors(
+        clean_dir / "model.safetensors",
+        {
+            "layer.weight": ("F8_E4M3", [4], bytes([0x38, 0x7E, 0xFE, 0x00])),
+            "layer.act": ("F8_E5M2", [4], bytes([0x3C, 0x7B, 0xFB, 0x00])),
+            "layer.weight_scale": ("F8_E8M0", [4], bytes([0x7F, 0x80, 0xFE, 0x01])),
+        },
+    )
+    clean_res = audit_weights(clean_dir)
+    assert clean_res["status"] == "PASS"
+    assert clean_res["summary"]["nonfinite_total"] == 0
+    assert clean_res["summary"]["scale_elements"] == 4
+
+    # Planted FP8 NaNs & Infs must FAIL (previously silently passed!)
+    bad_dir = tmp_path / "bad_fp8"
+    bad_dir.mkdir()
+    _write_safetensors(
+        bad_dir / "model.safetensors",
+        {
+            "w_e4m3.weight": ("F8_E4M3", [4], bytes([0x38, 0x7F, 0xFF, 0x7E])),
+            "w_e5m2.weight": ("F8_E5M2", [4], bytes([0x7C, 0xFC, 0x7D, 0xFF])),
+            "w_e8m0.weight_scale": ("F8_E8M0", [2], bytes([0x7F, 0xFF])),
+            "w_nvfp4.weight_scale_2": ("F32", [1], struct.pack("<f", 0.0)),
+        },
+    )
+    bad_res = audit_weights(bad_dir)
+    assert bad_res["status"] == "FAIL"
+    assert bad_res["summary"]["nonfinite_tensors"] == 3
+    assert bad_res["summary"]["nonfinite_total"] == 7
+    assert bad_res["summary"]["nan_total"] == 5
+    assert bad_res["summary"]["pos_inf_total"] == 1
+    assert bad_res["summary"]["neg_inf_total"] == 1
+    assert bad_res["summary"]["zero_scales"] == 1
+    assert "w_nvfp4.weight_scale_2" in bad_res["zero_scale_detail"]
+
+
+def test_safetensors_fp8_chunk_boundary_empty_and_multishard_duplicate_keys(tmp_path: Path, monkeypatch) -> None:
+    from quantcheck import weights
+
+    # Small chunk boundary: NaN/Inf split across chunk edges + empty 0-element FP8 tensor
+    orig_scan = weights._scan_float_bytes
+    monkeypatch.setattr(
+        weights,
+        "_scan_float_bytes",
+        lambda buf, dtype, is_scale, chunk_elems=2: orig_scan(buf, dtype, is_scale, chunk_elems=2),
+    )
+
+    d = tmp_path / "sharded_fp8"
+    d.mkdir()
+    _write_safetensors(
+        d / "shard-00001.safetensors",
+        {
+            "dup.weight": ("F8_E4M3", [5], bytes([0x38, 0x38, 0x7F, 0x38, 0xFF])),
+            "empty.weight": ("F8_E5M2", [0], b""),
+        },
+    )
+    _write_safetensors(
+        d / "shard-00002.safetensors",
+        {
+            "dup.weight": ("F8_E4M3", [3], bytes([0x38, 0x38, 0x7F])),
+        },
+    )
+    res = audit_weights(d, per_tensor_hashes=True)
+    assert res["status"] == "FAIL"
+    assert res["summary"]["nonfinite_total"] == 3
+    assert res["summary"]["nonfinite_tensors"] == 2
+    assert set(res["nonfinite_detail"]) == {"dup.weight", "shard-00002.safetensors:dup.weight"}
+    assert set(res["tensor_sha256"]) == {"dup.weight", "empty.weight", "shard-00002.safetensors:dup.weight"}
+

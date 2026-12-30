@@ -73,6 +73,7 @@ def test_action_yml_has_no_shell_interpolation_or_bare_pypi_install() -> None:
     assert "must not resolve to the same file" in script
     assert 'rm -f -- "${QC_JSON_OUT}"' in script
     assert 'rm -f -- "${QC_MD_OUT}"' in script
+    assert 'invalid_scales={inv:,}' in script
 
     if shutil.which("bash"):
         res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)

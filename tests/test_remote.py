@@ -348,3 +348,64 @@ def test_remote_separates_zero_and_subnormal_scale_tensor_counts() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_remote_scans_fp8_and_e8m0_scales_without_downloading_large_fp8_weights() -> None:
+    # Large F8_E4M3 weight matrix (256 KB > 65_536 elems) skipped in scales_and_norms_only mode,
+    # while F8_E8M0 weight_scale (256 bytes) and F8_E5M2 small scale are fetched and audited via HTTP 206.
+    big_w = bytes([0x38] * 262_144)
+    e8m0_bad = bytes([0x7F] * 255 + [0xFF])
+    e5m2_bad = bytes([0x3C, 0x7C, 0xFC, 0x7E])
+    payload = bytearray()
+    header: dict[str, object] = {}
+    for name, dtype, shape, raw in (
+        ("layer.weight", "F8_E4M3", [512, 512], big_w),
+        ("layer.weight_scale", "F8_E8M0", [256], e8m0_bad),
+        ("layer.input_scale", "F8_E5M2", [4], e5m2_bad),
+    ):
+        lo = len(payload)
+        payload.extend(raw)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [lo, len(payload)]}
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    blob = struct.pack("<Q", len(hb)) + hb + bytes(payload)
+
+    _RangeHandler.files = {"/fp8.safetensors": blob}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = audit_remote_safetensors(f"http://127.0.0.1:{port}/fp8.safetensors")
+        assert res["status"] == "FAIL"
+        assert res["summary"]["scanned_tensors"] == 2
+        assert res["summary"]["skipped_large_float_tensors"] == 1
+        assert res["summary"]["downloaded_fraction"] < 0.05
+        assert res["summary"]["nonfinite_total"] == 4  # 1 E8M0 NaN + 1 E5M2 NaN + 1 +Inf + 1 -Inf
+        assert res["summary"]["nan_total"] == 2
+        assert res["summary"]["pos_inf_total"] == 1
+        assert res["summary"]["neg_inf_total"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_recognizes_weight_scale_2_as_scale_tensor() -> None:
+    s2 = struct.pack("<f", 0.0)
+    header = {"layer.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [0, 4]}}
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    blob = struct.pack("<Q", len(hb)) + hb + s2
+
+    _RangeHandler.files = {"/scale2.safetensors": blob}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = audit_remote_safetensors(f"http://127.0.0.1:{port}/scale2.safetensors")
+        assert res["status"] == "WARN"
+        assert res["summary"]["scale_elements"] == 1
+        assert res["summary"]["zero_scales"] == 1
+        assert list(res["zero_scale_detail"]) == ["layer.weight_scale_2"]
+    finally:
+        server.shutdown()
+        server.server_close()

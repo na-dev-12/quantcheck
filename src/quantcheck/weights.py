@@ -17,6 +17,7 @@ DTYPE_WIDTH: dict[str, int] = {
     "I8": 1,
     "F8_E4M3": 1,
     "F8_E5M2": 1,
+    "F8_E8M0": 1,
     "I16": 2,
     "U16": 2,
     "F16": 2,
@@ -30,10 +31,13 @@ DTYPE_WIDTH: dict[str, int] = {
 }
 
 
+FLOAT_DTYPES: tuple[str, ...] = ("BF16", "F16", "F32", "F64", "F8_E4M3", "F8_E5M2", "F8_E8M0")
+
 _SCALE_SUFFIXES: tuple[str, ...] = (
     ".scales",
     ".weight_scale",
     ".weight_scale_inv",
+    ".weight_scale_2",
     ".input_scale",
     ".scale",
 )
@@ -84,7 +88,7 @@ def _scan_float_bytes(
     is_scale: bool,
     chunk_elems: int = 4_194_304,
 ) -> dict[str, int]:
-    """Scan BF16/F16/F32/F64 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal."""
+    """Scan BF16/F16/F32/F64/F8_E4M3/F8_E5M2/F8_E8M0 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal."""
     out = {
         "nan": 0,
         "pos_inf": 0,
@@ -93,7 +97,43 @@ def _scan_float_bytes(
         "zero": 0,
         "subnormal": 0,
     }
-    if dtype == "BF16":
+    if dtype == "F8_E4M3":
+        # OCP FP8 E4M3FN: sign(1), exp(4), mant(3). 0x7F and 0xFF are NaN; there is no Inf.
+        for start in range(0, buf.size, chunk_elems):
+            x = buf[start : start + chunk_elems]
+            ax = x & np.uint8(0x7F)
+            out["nan"] += int(np.count_nonzero(ax == np.uint8(0x7F)))
+            if is_scale:
+                is_zero_exp = (ax & np.uint8(0x78)) == 0
+                if np.any(is_zero_exp):
+                    out["zero"] += int(np.count_nonzero(ax == 0))
+                    out["subnormal"] += int(np.count_nonzero(is_zero_exp & ((ax & np.uint8(0x07)) != 0)))
+    elif dtype == "F8_E5M2":
+        # OCP/IEEE FP8 E5M2: sign(1), exp(5), mant(2). 0x7C/+Inf, 0xFC/-Inf, 0x7D..0x7F & 0xFD..0xFF NaN.
+        for start in range(0, buf.size, chunk_elems):
+            x = buf[start : start + chunk_elems]
+            exp = x & np.uint8(0x7C)
+            frac = x & np.uint8(0x03)
+            is_nf = exp == np.uint8(0x7C)
+            if np.any(is_nf):
+                is_nan = is_nf & (frac != 0)
+                is_inf = is_nf & (frac == 0)
+                out["nan"] += int(np.count_nonzero(is_nan))
+                out["pos_inf"] += int(np.count_nonzero(is_inf & ((x & np.uint8(0x80)) == 0)))
+                out["neg_inf"] += int(np.count_nonzero(is_inf & ((x & np.uint8(0x80)) != 0)))
+            if is_scale:
+                is_zero_exp = exp == 0
+                if np.any(is_zero_exp):
+                    out["zero"] += int(np.count_nonzero(is_zero_exp & (frac == 0)))
+                    out["subnormal"] += int(np.count_nonzero(is_zero_exp & (frac != 0)))
+    elif dtype == "F8_E8M0":
+        # OCP MX E8M0 unsigned power-of-two scale: 0xFF is NaN; no zero and no Inf; 0x00 is 2^-127 (FP32 subnormal).
+        for start in range(0, buf.size, chunk_elems):
+            x = buf[start : start + chunk_elems]
+            out["nan"] += int(np.count_nonzero(x == np.uint8(0xFF)))
+            if is_scale:
+                out["subnormal"] += int(np.count_nonzero(x == np.uint8(0x00)))
+    elif dtype == "BF16":
         u16 = buf.view("<u2")
         for start in range(0, u16.size, chunk_elems):
             x = u16[start : start + chunk_elems]
@@ -279,6 +319,7 @@ def audit_weights(
     tensor_hashes: dict[str, str] = {}
     shard_summaries: list[dict[str, Any]] = []
     all_tensor_names: set[str] = set()
+    seen_tensor_keys: set[str] = set()
 
     total_nonfinite = 0
     total_nan = 0
@@ -326,18 +367,28 @@ def audit_weights(
         for name, spec in header.items():
             all_tensor_names.add(name)
             total_tensors += 1
+            if name not in seen_tensor_keys:
+                t_key = name
+            else:
+                base_key = f"{shard.name}:{name}"
+                t_key = base_key
+                dup_idx = 2
+                while t_key in seen_tensor_keys:
+                    t_key = f"{base_key}#{dup_idx}"
+                    dup_idx += 1
+            seen_tensor_keys.add(t_key)
             dtype = spec["dtype"]
             dtype_counts[dtype] = dtype_counts.get(dtype, 0) + 1
             lo, hi = spec["data_offsets"]
             buf = raw_mm[lo:hi]
             if per_tensor_hashes:
-                tensor_hashes[name] = hashlib.sha256(buf.tobytes()).hexdigest()
+                tensor_hashes[t_key] = hashlib.sha256(buf.tobytes()).hexdigest()
 
             is_scale = _is_scale_tensor_name(name)
-            if dtype in ("BF16", "F16", "F32", "F64"):
+            if dtype in FLOAT_DTYPES:
                 stats = _scan_float_bytes(buf, dtype, is_scale=is_scale)
                 if stats["nonfinite"] > 0:
-                    nonfinite_tensors[name] = {
+                    nonfinite_tensors[t_key] = {
                         "nonfinite": stats["nonfinite"],
                         "nan": stats["nan"],
                         "pos_inf": stats["pos_inf"],
@@ -352,13 +403,13 @@ def audit_weights(
                     n_elem = math.prod(spec["shape"])
                     total_scale_elements += n_elem
                     if stats["zero"] > 0:
-                        zero_scale_tensors[name] = {
+                        zero_scale_tensors[t_key] = {
                             "zero": stats["zero"],
                             "size": n_elem,
                         }
                         total_zero_scales += stats["zero"]
                     if stats["subnormal"] > 0:
-                        subnormal_scale_tensors[name] = {
+                        subnormal_scale_tensors[t_key] = {
                             "subnormal": stats["subnormal"],
                             "size": n_elem,
                         }
@@ -407,7 +458,7 @@ def audit_weights(
                         total_nonzero_constant_groups += nz_c
                         total_all_zero_groups += z_c
                         if nz_c > 0 or z_c > 0:
-                            constant_group_tensors[name] = {
+                            constant_group_tensors[t_key] = {
                                 "nonzero_constant_groups": nz_c,
                                 "all_zero_groups": z_c,
                                 "total_groups": tg,

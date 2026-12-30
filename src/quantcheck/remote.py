@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from .weights import DTYPE_WIDTH, _is_scale_tensor_name, _scan_float_bytes
+from .weights import DTYPE_WIDTH, FLOAT_DTYPES, _is_scale_tensor_name, _scan_float_bytes
 
 _MAX_HEADER_BYTES = 128 * 1024 * 1024
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
@@ -285,7 +285,7 @@ def audit_remote_safetensors(
     if not layout_errors:
         for name, spec in header.items():
             dtype = spec["dtype"]
-            if dtype not in ("BF16", "F16", "F32", "F64"):
+            if dtype not in FLOAT_DTYPES:
                 skipped_nonfloat += 1
                 continue
             if scales_and_norms_only and not (

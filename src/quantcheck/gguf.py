@@ -1,4 +1,4 @@
-"""Native zero-copy GGUF v2/v3 binary tensor scanner (FP16/BF16/F32/F64 + Q/K/IQ super-block scales, including split-scale IQ1_M)."""
+"""Native zero-copy GGUF v2/v3 binary tensor scanner (float, FP8, integer, and Q/K/IQ/TQ/MXFP4/NVFP4 super-block scales)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,10 @@ from .weights import sha256_file
 
 GGUF_MAGIC = b"GGUF"
 _GGML_TYPE_IQ1_M = 29
+_GGML_TYPE_MXFP4 = 39
+_GGML_TYPE_NVFP4 = 40
+_GGML_TYPE_F8_E4M3 = 43
+_GGML_INT_TYPES = frozenset({24, 25, 26, 27})
 _BLOCK_CHUNK = 1_048_576
 
 # GGUF metadata value type IDs
@@ -55,9 +59,21 @@ GGML_TYPES: dict[int, tuple[str, int, int, tuple[int, ...]]] = {
     21: ("IQ3_S", 256, 110, (0,)),
     22: ("IQ2_S", 256, 82, (0,)),
     23: ("IQ4_XS", 256, 136, (0,)),
+    24: ("I8", 1, 1, ()),
+    25: ("I16", 1, 2, ()),
+    26: ("I32", 1, 4, ()),
+    27: ("I64", 1, 8, ()),
     28: ("F64", 1, 8, ()),
     _GGML_TYPE_IQ1_M: ("IQ1_M", 256, 56, ()),  # FP16 scale split across four words
     30: ("BF16", 1, 2, ()),
+    34: ("TQ1_0", 256, 54, (52,)),  # BitNet ternary 1.58-bit: qs[48] + qh[4] + FP16 d
+    35: ("TQ2_0", 256, 66, (64,)),  # BitNet ternary 2-bit: qs[64] + FP16 d
+    _GGML_TYPE_MXFP4: ("MXFP4", 32, 17, ()),  # uint8 E8M0 e at offset 0 + qs[16]
+    _GGML_TYPE_NVFP4: ("NVFP4", 64, 36, ()),  # uint8 UE4M3 d[4] at offsets 0..3 + qs[32]
+    41: ("Q1_0", 128, 18, (0,)),  # FP16 d + qs[16]
+    42: ("Q2_0", 64, 18, (0,)),  # FP16 d + qs[16]
+    _GGML_TYPE_F8_E4M3: ("F8_E4M3", 1, 1, ()),  # OCP FP8 E4M3FN element-wise
+    143: ("PTQ1_0", 128, 28, (26,)),  # Ternary group-128: qs[24] + qh[2] + FP16 d
 }
 
 
@@ -213,6 +229,74 @@ def _scan_f32_u32(u32: np.ndarray) -> dict[str, int]:
     }
 
 
+def _scan_f8_e4m3_u8(u8: np.ndarray) -> dict[str, int]:
+    """Scan OCP FP8 E4M3FN bytes (0x7F and 0xFF are NaN; no Inf)."""
+    ax = u8 & np.uint8(0x7F)
+    nan = int(np.count_nonzero(ax == np.uint8(0x7F)))
+    is_ze = (ax & np.uint8(0x78)) == 0
+    zero = int(np.count_nonzero(ax == 0))
+    subnormal = int(np.count_nonzero(is_ze & ((ax & np.uint8(0x07)) != 0)))
+    return {
+        "nan": nan,
+        "pos_inf": 0,
+        "neg_inf": 0,
+        "nonfinite": nan,
+        "zero": zero,
+        "subnormal": subnormal,
+    }
+
+
+def _scan_mxfp4_e8m0_u8(u8: np.ndarray) -> dict[str, int]:
+    """Scan MXFP4 E8M0 scale bytes (0xFF is NaN; no zero; 0..1 decode to FP32 subnormals under GGML_E8M0_TO_FP32_HALF)."""
+    nan = int(np.count_nonzero(u8 == np.uint8(0xFF)))
+    subnormal = int(np.count_nonzero(u8 < np.uint8(2)))
+    return {
+        "nan": nan,
+        "pos_inf": 0,
+        "neg_inf": 0,
+        "nonfinite": nan,
+        "zero": 0,
+        "subnormal": subnormal,
+    }
+
+
+def _scan_nvfp4_ue4m3_u8(u8: np.ndarray) -> dict[str, int]:
+    """Scan NVFP4 unsigned UE4M3 scale bytes: 0x7F/0xFF are NaN, 0x80..0xFE have an invalid sign bit."""
+    is_nan = (u8 & np.uint8(0x7F)) == np.uint8(0x7F)
+    is_neg_non_nan = ((u8 & np.uint8(0x80)) != 0) & (~is_nan)
+    is_valid_unsigned = (u8 & np.uint8(0x80)) == 0
+    nan = int(np.count_nonzero(is_nan))
+    invalid_sign = int(np.count_nonzero(is_neg_non_nan))
+    zero = int(np.count_nonzero(u8 == np.uint8(0x00)))
+    subnormal = int(np.count_nonzero(is_valid_unsigned & (u8 > np.uint8(0x00)) & (u8 < np.uint8(0x08))))
+    return {
+        "nan": nan,
+        "pos_inf": 0,
+        "neg_inf": 0,
+        "nonfinite": nan,
+        "invalid_sign": invalid_sign,
+        "zero": zero,
+        "subnormal": subnormal,
+    }
+
+
+def _alloc_tensor_key(seen: set[str], shard_name: str, tensor_name: str) -> str:
+    """Return a unique, consistent detail key for a tensor across all detail dicts in a scan."""
+    if tensor_name not in seen:
+        seen.add(tensor_name)
+        return tensor_name
+    base = f"{shard_name}:{tensor_name}"
+    if base not in seen:
+        seen.add(base)
+        return base
+    idx = 2
+    while f"{base}#{idx}" in seen:
+        idx += 1
+    key = f"{base}#{idx}"
+    seen.add(key)
+    return key
+
+
 def audit_gguf_weights(
     target: str | Path,
     *,
@@ -239,9 +323,12 @@ def audit_gguf_weights(
     total_neg_inf = 0
     total_zero_scales = 0
     total_subnormal_scales = 0
+    total_invalid_scales = 0
     type_counts: dict[str, int] = {}
     unknown_tensors: list[dict[str, Any]] = []
+    seen_tensor_keys: set[str] = set()
     nonfinite_detail: dict[str, dict[str, Any]] = {}
+    invalid_scale_detail: dict[str, dict[str, Any]] = {}
     zero_scale_detail: dict[str, dict[str, Any]] = {}
     subnormal_scale_detail: dict[str, dict[str, Any]] = {}
     layout_errors: list[str] = []
@@ -258,6 +345,7 @@ def audit_gguf_weights(
         for t in tensors:
             total_tensors += 1
             name = t["name"]
+            t_key = _alloc_tensor_key(seen_tensor_keys, shard.name, name)
             gtype = t["ggml_type"]
             dims = t["dims"]
             n_elems = math.prod(dims) if dims else 0
@@ -281,14 +369,23 @@ def audit_gguf_weights(
                 continue
 
             raw = mm[lo:hi]
-            if gtype == 0:  # F32
+            if gtype in _GGML_INT_TYPES:
+                # Exact integer element span already verified above; integers cannot encode NaN/Inf.
+                continue
+            elif gtype == 0:  # F32
                 arr = raw.view("<f4")
                 nan = int(np.count_nonzero(np.isnan(arr)))
                 pinf = int(np.count_nonzero(np.isposinf(arr)))
                 ninf = int(np.count_nonzero(np.isneginf(arr)))
                 nf = nan + pinf + ninf
                 if nf:
-                    nonfinite_detail[name] = {"nonfinite": nf, "nan": nan, "pos_inf": pinf, "neg_inf": ninf, "size": n_elems}
+                    nonfinite_detail[t_key] = {
+                        "nonfinite": nf,
+                        "nan": nan,
+                        "pos_inf": pinf,
+                        "neg_inf": ninf,
+                        "size": n_elems,
+                    }
                     total_nonfinite += nf
                     total_nan += nan
                     total_pos_inf += pinf
@@ -296,7 +393,10 @@ def audit_gguf_weights(
             elif gtype == 1:  # F16
                 st = _scan_fp16_u16(raw.view("<u2"))
                 if st["nonfinite"]:
-                    nonfinite_detail[name] = {**{k: st[k] for k in ("nonfinite", "nan", "pos_inf", "neg_inf")}, "size": n_elems}
+                    nonfinite_detail[t_key] = {
+                        **{k: st[k] for k in ("nonfinite", "nan", "pos_inf", "neg_inf")},
+                        "size": n_elems,
+                    }
                     total_nonfinite += st["nonfinite"]
                     total_nan += st["nan"]
                     total_pos_inf += st["pos_inf"]
@@ -304,7 +404,10 @@ def audit_gguf_weights(
             elif gtype == 30:  # BF16
                 st = _scan_bf16_u16(raw.view("<u2"))
                 if st["nonfinite"]:
-                    nonfinite_detail[name] = {**{k: st[k] for k in ("nonfinite", "nan", "pos_inf", "neg_inf")}, "size": n_elems}
+                    nonfinite_detail[t_key] = {
+                        **{k: st[k] for k in ("nonfinite", "nan", "pos_inf", "neg_inf")},
+                        "size": n_elems,
+                    }
                     total_nonfinite += st["nonfinite"]
                     total_nan += st["nan"]
                     total_pos_inf += st["pos_inf"]
@@ -316,11 +419,105 @@ def audit_gguf_weights(
                 ninf = int(np.count_nonzero(np.isneginf(arr)))
                 nf = nan + pinf + ninf
                 if nf:
-                    nonfinite_detail[name] = {"nonfinite": nf, "nan": nan, "pos_inf": pinf, "neg_inf": ninf, "size": n_elems}
+                    nonfinite_detail[t_key] = {
+                        "nonfinite": nf,
+                        "nan": nan,
+                        "pos_inf": pinf,
+                        "neg_inf": ninf,
+                        "size": n_elems,
+                    }
                     total_nonfinite += nf
                     total_nan += nan
                     total_pos_inf += pinf
                     total_neg_inf += ninf
+            elif gtype == _GGML_TYPE_F8_E4M3:  # F8_E4M3 (element-wise OCP E4M3FN)
+                nan = 0
+                elem_chunk = block_chunk * 4
+                for e0 in range(0, n_elems, elem_chunk):
+                    st = _scan_f8_e4m3_u8(raw[e0 : e0 + elem_chunk])
+                    nan += st["nan"]
+                if nan:
+                    nonfinite_detail[t_key] = {
+                        "nonfinite": nan,
+                        "nan": nan,
+                        "pos_inf": 0,
+                        "neg_inf": 0,
+                        "size": n_elems,
+                        "ggml_type": tname,
+                    }
+                    total_nonfinite += nan
+                    total_nan += nan
+            elif gtype == _GGML_TYPE_MXFP4:  # MXFP4 (32 elems, 17 bytes: E8M0 e at offset 0)
+                blks = raw.reshape(n_blocks, blk_bytes)
+                total_blocks_checked += n_blocks
+                total_scales_checked += n_blocks
+                nan = subnormals = 0
+                for b0 in range(0, n_blocks, block_chunk):
+                    st = _scan_mxfp4_e8m0_u8(blks[b0 : b0 + block_chunk, 0])
+                    nan += st["nan"]
+                    subnormals += st["subnormal"]
+                if nan:
+                    nonfinite_detail[t_key] = {
+                        "nonfinite": nan,
+                        "nan": nan,
+                        "pos_inf": 0,
+                        "neg_inf": 0,
+                        "size": n_blocks,
+                        "ggml_type": tname,
+                    }
+                    total_nonfinite += nan
+                    total_nan += nan
+                if subnormals:
+                    subnormal_scale_detail[t_key] = {
+                        "subnormal": subnormals,
+                        "size": n_blocks,
+                        "ggml_type": tname,
+                    }
+                    total_subnormal_scales += subnormals
+            elif gtype == _GGML_TYPE_NVFP4:  # NVFP4 (64 elems, 36 bytes: 4 UE4M3 scales at offsets 0..3)
+                blks = raw.reshape(n_blocks, blk_bytes)
+                total_blocks_checked += n_blocks
+                n_scales = n_blocks * 4
+                total_scales_checked += n_scales
+                nan = inv_sign = zeros = subnormals = 0
+                for b0 in range(0, n_blocks, block_chunk):
+                    st = _scan_nvfp4_ue4m3_u8(blks[b0 : b0 + block_chunk, 0:4].ravel())
+                    nan += st["nan"]
+                    inv_sign += st["invalid_sign"]
+                    zeros += st["zero"]
+                    subnormals += st["subnormal"]
+                if nan:
+                    nonfinite_detail[t_key] = {
+                        "nonfinite": nan,
+                        "nan": nan,
+                        "pos_inf": 0,
+                        "neg_inf": 0,
+                        "size": n_scales,
+                        "ggml_type": tname,
+                    }
+                    total_nonfinite += nan
+                    total_nan += nan
+                if inv_sign:
+                    invalid_scale_detail[t_key] = {
+                        "invalid_sign_scales": inv_sign,
+                        "size": n_scales,
+                        "ggml_type": tname,
+                    }
+                    total_invalid_scales += inv_sign
+                if zeros:
+                    zero_scale_detail[t_key] = {
+                        "zero": zeros,
+                        "size": n_scales,
+                        "ggml_type": tname,
+                    }
+                    total_zero_scales += zeros
+                if subnormals:
+                    subnormal_scale_detail[t_key] = {
+                        "subnormal": subnormals,
+                        "size": n_scales,
+                        "ggml_type": tname,
+                    }
+                    total_subnormal_scales += subnormals
             elif gtype == 15:  # Q8_K (F32 d at offset 0)
                 blks = raw.reshape(n_blocks, blk_bytes)
                 total_blocks_checked += n_blocks
@@ -336,7 +533,7 @@ def audit_gguf_weights(
                     subnormals += st["subnormal"]
                 nf = nan + pinf + ninf
                 if nf:
-                    nonfinite_detail[name] = {
+                    nonfinite_detail[t_key] = {
                         "nonfinite": nf,
                         "nan": nan,
                         "pos_inf": pinf,
@@ -349,10 +546,18 @@ def audit_gguf_weights(
                     total_pos_inf += pinf
                     total_neg_inf += ninf
                 if zeros:
-                    zero_scale_detail[name] = {"zero": zeros, "size": n_blocks, "ggml_type": tname}
+                    zero_scale_detail[t_key] = {
+                        "zero": zeros,
+                        "size": n_blocks,
+                        "ggml_type": tname,
+                    }
                     total_zero_scales += zeros
                 if subnormals:
-                    subnormal_scale_detail[name] = {"subnormal": subnormals, "size": n_blocks, "ggml_type": tname}
+                    subnormal_scale_detail[t_key] = {
+                        "subnormal": subnormals,
+                        "size": n_blocks,
+                        "ggml_type": tname,
+                    }
                     total_subnormal_scales += subnormals
             elif gtype == _GGML_TYPE_IQ1_M or scale_offsets:
                 # Quantized super-blocks with FP16 d (and optionally dmin), including split-scale IQ1_M
@@ -377,7 +582,7 @@ def audit_gguf_weights(
                         t_zero += st["zero"]
                         t_sub += st["subnormal"]
                 if t_nf:
-                    nonfinite_detail[name] = {
+                    nonfinite_detail[t_key] = {
                         "nonfinite": t_nf,
                         "nan": t_nan,
                         "pos_inf": t_pinf,
@@ -390,14 +595,14 @@ def audit_gguf_weights(
                     total_pos_inf += t_pinf
                     total_neg_inf += t_ninf
                 if t_zero:
-                    zero_scale_detail[name] = {
+                    zero_scale_detail[t_key] = {
                         "zero": t_zero,
                         "size": n_blocks * fields,
                         "ggml_type": tname,
                     }
                     total_zero_scales += t_zero
                 if t_sub:
-                    subnormal_scale_detail[name] = {
+                    subnormal_scale_detail[t_key] = {
                         "subnormal": t_sub,
                         "size": n_blocks * fields,
                         "ggml_type": tname,
@@ -430,6 +635,12 @@ def audit_gguf_weights(
         reasons.append(
             f"{total_nonfinite:,} nonfinite GGUF value(s)/super-block scale(s) across {len(nonfinite_detail)} tensor(s) "
             f"(nan={total_nan:,}, +inf={total_pos_inf:,}, -inf={total_neg_inf:,})"
+        )
+    if total_invalid_scales > 0:
+        status = "FAIL"
+        reasons.append(
+            f"{total_invalid_scales:,} invalid NVFP4 unsigned UE4M3 scale(s) with sign bit set across "
+            f"{len(invalid_scale_detail)} tensor(s)"
         )
     if total_zero_scales > 0:
         if fail_on_zero_scales:
@@ -476,6 +687,8 @@ def audit_gguf_weights(
             "nan_total": total_nan,
             "pos_inf_total": total_pos_inf,
             "neg_inf_total": total_neg_inf,
+            "invalid_scales": total_invalid_scales,
+            "invalid_scale_tensors": len(invalid_scale_detail),
             "zero_scales": total_zero_scales,
             "zero_scale_tensors": len(zero_scale_detail),
             "subnormal_scales": total_subnormal_scales,
@@ -489,6 +702,7 @@ def audit_gguf_weights(
         "layout_errors": layout_errors,
         "unknown_tensors": unknown_tensors,
         "nonfinite_detail": nonfinite_detail,
+        "invalid_scale_detail": invalid_scale_detail,
         "zero_scale_detail": zero_scale_detail,
         "subnormal_scale_detail": subnormal_scale_detail,
     }

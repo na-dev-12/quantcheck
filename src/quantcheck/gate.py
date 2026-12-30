@@ -457,8 +457,9 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
                     f"(partial: {s['scanned_tensors']}/{s['tensor_count']} tensors scanned{frac_s})"
                 )
             elif wfmt == "gguf":
+                inv_s = f", {s['invalid_scales']:,} invalid scales" if s.get("invalid_scales", 0) else ""
                 meas = (
-                    f"{s['nonfinite_total']:,} nonfinite, {s['zero_scales']:,} zero scales, "
+                    f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales, "
                     f"{s['checked_quant_blocks']:,} quant blocks ({s['tensor_count']} tensors)"
                 )
             else:
