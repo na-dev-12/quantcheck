@@ -11,7 +11,7 @@ Live multi-checkpoint experiments audited `Qwen/Qwen3-0.6B` (BF16 parent, revisi
 | **Stock Mixed 4/6** | Mixed 4/6 (`350,052,352`) | `mlx-lm` `mixed_4_6` predicate, group-64 | Higher-bit stock comparator |
 | **Stock GPTQ (b=1)** | 4-bit (`335,372,288`) | `mlx-lm 0.32.2` GPTQ, 128 WikiText-2 train windows (512 tok, seed 123), `batch_size=1` | Healthy GPTQ baseline |
 | **GPTQ Batch-8 (broken)** | 4-bit (`335,372,288`) | Identical `mlx-lm 0.32.2` GPTQ run at default `batch_size=8` (`gptq-initial`) | Silent nonfinite failure witness (`190,464` nonfinite) |
-| **GPTQ Batch-8 + FP32 cast** | 4-bit (`335,372,288`) | Identical `batch_size=8` run (`cal_hash=d53424d0...`) with ONLY `docs/mlx-gptq-nan-patch.md` applied | Isolated 1-line upstream patch verification |
+| **GPTQ Batch-8 + FP32 cast** | 4-bit (`335,372,288`) | Identical `batch_size=8` run with ONLY `docs/mlx-gptq-nan-patch.md` applied | Isolated 1-line upstream patch verification |
 | **Refit (data-free)** | 4-bit (`335,372,288`) | Data-free scale/bias refit over RTN 4-bit | ARC-Easy & WikiText-2 ablation (excluded from live KL matrix) |
 | **Calibrated** | 4-bit (`335,372,288`) | Activation-calibrated 4-bit scale/bias optimization on WikiText-2 windows | Primary calibrated comparator |
 | **GPTQ Refined** | 4-bit (`335,372,288`) | Two-sweep coordinate/least-squares refinement over `Stock GPTQ (b=1)` keeping tied embeddings unchanged | Lowest WikiText-2 PPL checkpoint |
@@ -25,7 +25,7 @@ Live multi-checkpoint experiments audited `Qwen/Qwen3-0.6B` (BF16 parent, revisi
 
 ### 2.1 Silent Nonfinite GPTQ Conversion, Group Cross-Tabulation & Isolated 1-Line Patch Proof (`quantcheck weights`)
 
-Running stock `mlx-lm 0.32.2` GPTQ on `Qwen/Qwen3-0.6B` with 128 WikiText-2 train windows (512 tokens, seed 123, calibration hash `d53424d04c3cfad5898596ba22610e10392c7d0a007fe7c3808fb6df0583809b`) at default `batch_size=8` wrote a loadable `model.safetensors` (`335,451,112` file bytes, `704` tensors).
+Running stock `mlx-lm 0.32.2` GPTQ on `Qwen/Qwen3-0.6B` with 128 WikiText-2 train windows (512 tokens, seed 123) at default `batch_size=8` wrote a loadable `model.safetensors` (`335,451,112` file bytes, `704` tensors).
 
 Running `quantcheck gate` on `gptq-initial` short-circuited before loading MLX (`0.25 s` warm-cache after removing post-failure MLX fingerprint execution; `0.47 s` cold weight scan), exiting `2` (`FAIL`) with:
 - **`190,464` nonfinite BF16 values** across 6 tensors: `95,232` NaNs (`31,744 / 32,768` per `scales` tensor in `layers.12`, `18`, `22` `self_attn.o_proj`) and **`95,232` −Inf values** (`31,744 / 32,768` per `biases` tensor in those same three layers).
@@ -52,7 +52,7 @@ This cross-tabulation shows both why constant-code collapse and nonfinite scales
 | 22 | 1,045.69 | **−1,482.01** (−1.42× $\lambda$) | +949.04 | +1,209.93 | **False** / True / True |
 
 **Isolated verification of the 1-line upstream patch ([`mlx-gptq-nan-patch.md`](mlx-gptq-nan-patch.md)):**
-Re-running the exact same `batch_size=8` GPTQ build (`cal_hash=d53424d0...`) with **only** the 1-line `xf = x.flatten(0, -2).astype(mx.float32)` cast (no symmetrization or other edits) completed all 196 layers in `89.55 s` (`model.safetensors` SHA-256 `76cc6607583ca595...`), passed disk reload parity, and cleared the full `quantcheck gate --ref base --prefix "The correct answer is **"`:
+Re-running the exact same `batch_size=8` GPTQ build with **only** the 1-line `xf = x.flatten(0, -2).astype(mx.float32)` cast (no symmetrization or other edits) completed all 196 layers in `89.55 s`, passed disk reload parity, and cleared the full `quantcheck gate --ref base --prefix "The correct answer is **"`:
 
 | Batch-8 GPTQ Run | Reload Parity | Nonfinite / Dead Groups | Mean Token KL (387 tok, prompt-clustered 95% CI) | Prefixed Order Smoke (24 Qs) | Chat Leaks (32 Qs) | Gate Verdict |
 |---|---|---:|---|---:|---:|---|
@@ -98,7 +98,7 @@ Confidence intervals below use **prompt-clustered ratio bootstrap** (`32` prompt
 | **Refined-Sequence** *(parent: GPTQ Refined)* | **`FAIL`** | **`1.3087`** `[1.0851, 1.6176]` | **`298/387` (`77.0%`)** | **`10.2465`** `[8.7976, 11.7410]` | **`0.5030`** `[0.3982, 0.6163]` | **64.7%** |
 
 Key takeaways:
-- Relative to its actual parent **`GPTQ Refined`** (`0.1605` nats), `Refined-Sequence` (`1.3087` nats) increased mean token KL by **`8.15×`** (and **`10.0×`** relative to `Calibrated`'s `0.1309`). Opening tokens accounted for `64.7%` of `Refined-Sequence`'s total KL, while subsequent 355 positions still diverged `3.56×` vs. `GPTQ Refined` (`0.5030` vs. `0.1412` nats).
+- Relative to its actual parent **`GPTQ Refined`** (`0.1605` nats), `Refined-Sequence` (`1.3087` nats) increased mean token KL by **`8.16×`** (`1.308683 / 0.160475 = 8.155×` from unrounded means) (and **`10.0×`** relative to `Calibrated`'s `0.1309`). Opening tokens accounted for `64.7%` of `Refined-Sequence`'s total KL, while subsequent 355 positions still diverged `3.56×` vs. `GPTQ Refined` (`0.5030` vs. `0.1412` nats).
 - On the separate 32-prompt opening-token set drawn from the held-out 64-prompt chat suite, opening KL was `0.3076` (`Calibrated`), `0.4808` (`Mixed 4/6`), `0.7413` (`Stock GPTQ`), `0.7439` (`GPTQ Refined`), `0.7453` (`Community`), and `8.0277` (`Refined-Sequence`).
 - Scale-tier thresholds (`sub_2b`: `0.35 / 1.00` nats; `mid_2b_14b_heuristic`: `0.15 / 0.45`; `large_14b_plus_heuristic`: `0.08 / 0.25`) have only been empirically checked on `0.6B`; larger tiers are unvalidated heuristic defaults and can be overridden via `--max-mean-kl`.
 
