@@ -1,23 +1,32 @@
 name: "quantcheck"
-description: "Pre-release integrity gate for quantized LLMs (safetensors, GGUF v2/v3, and single-file hf:// Range scans)."
+description: "Pre-release integrity gate for quantized LLMs (safetensors, GGUF v2/v3, single/multi-shard hf:// Range scans, and Hub sweeps)."
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
   target:
-    description: "Checkpoint directory, .safetensors file, .gguf file, or single-file hf://org/repo[/file][@rev] URI."
-    required: true
+    description: "Checkpoint directory, .safetensors file, .gguf file, hf://org/repo[@rev][/file] URI, or (for command='sweep') target path/URI."
+    required: false
+    default: ""
+  targets-file:
+    description: "(sweep only) Optional newline-delimited file of target paths or hf:// URIs."
+    required: false
+    default: ""
   command:
-    description: "Subcommand to run: weights (default), gate, or fingerprint."
+    description: "Subcommand to run: weights (default), gate, fingerprint, or sweep."
     required: false
     default: "weights"
+  workers:
+    description: "(weights, gate, or sweep) Bounded worker threads for remote HTTP 206 Range scans."
+    required: false
+    default: "4"
   strict:
     description: "Treat WARN and PASS_PARTIAL as failures (exit 2) in addition to FAIL/ERROR/UNSUPPORTED."
     required: false
     default: "false"
   fail-on-zero-scales:
-    description: "(weights only) Fail instead of warn on exact-zero scales."
+    description: "(weights or sweep) Fail instead of warn on exact-zero scales."
     required: false
     default: "false"
   offline:
@@ -33,7 +42,11 @@ inputs:
     required: false
     default: ""
   md-out:
-    description: "(gate only) Optional path to write the Markdown scorecard. Defaults to a file in RUNNER_TEMP."
+    description: "(gate or sweep) Optional path to write the Markdown scorecard/summary. Defaults to a file in RUNNER_TEMP."
+    required: false
+    default: ""
+  html-out:
+    description: "Optional path to write a self-contained interactive HTML report."
     required: false
     default: ""
   step-summary:
@@ -64,8 +77,11 @@ outputs:
     description: "Path to the JSON receipt produced by this run (empty if no receipt was written)."
     value: ${{ steps.run.outputs.json-path }}
   md-path:
-    description: "Path to the Markdown scorecard produced by gate runs (empty otherwise)."
+    description: "Path to the Markdown scorecard produced by gate/sweep runs (empty otherwise)."
     value: ${{ steps.run.outputs.md-path }}
+  html-path:
+    description: "Path to the self-contained interactive HTML report when html-out is set (empty otherwise)."
+    value: ${{ steps.run.outputs.html-path }}
 
 runs:
   using: "composite"
@@ -81,13 +97,16 @@ runs:
       shell: bash
       env:
         QC_TARGET: ${{ inputs.target }}
+        QC_TARGETS_FILE: ${{ inputs.targets-file }}
         QC_COMMAND: ${{ inputs.command }}
+        QC_WORKERS: ${{ inputs.workers }}
         QC_STRICT: ${{ inputs.strict }}
         QC_FAIL_ON_ZERO_SCALES: ${{ inputs.fail-on-zero-scales }}
         QC_OFFLINE: ${{ inputs.offline }}
         QC_COMPARE: ${{ inputs.compare }}
         QC_JSON_OUT: ${{ inputs.json-out }}
         QC_MD_OUT: ${{ inputs.md-out }}
+        QC_HTML_OUT: ${{ inputs.html-out }}
         QC_STEP_SUMMARY: ${{ inputs.step-summary }}
         QC_SETUP_PYTHON: ${{ inputs.setup-python }}
         QC_HF_TOKEN: ${{ inputs.hf-token }}
@@ -121,28 +140,47 @@ runs:
         require_bool "setup-python" "${QC_SETUP_PYTHON}"
 
         reject_newlines "target" "${QC_TARGET}"
+        reject_newlines "targets-file" "${QC_TARGETS_FILE}"
+        reject_newlines "workers" "${QC_WORKERS}"
         reject_newlines "compare" "${QC_COMPARE}"
         reject_newlines "json-out" "${QC_JSON_OUT}"
         reject_newlines "md-out" "${QC_MD_OUT}"
+        reject_newlines "html-out" "${QC_HTML_OUT}"
         reject_newlines "hf-token" "${QC_HF_TOKEN}"
 
-        if [ -z "${QC_TARGET}" ]; then
-          die "input 'target' must not be empty"
-        fi
-
         case "${QC_COMMAND}" in
-          weights|gate|fingerprint) ;;
-          *) die "input 'command' must be one of 'weights', 'gate', or 'fingerprint', got '${QC_COMMAND}'" ;;
+          weights|gate|fingerprint|sweep) ;;
+          *) die "input 'command' must be one of 'weights', 'gate', 'fingerprint', or 'sweep', got '${QC_COMMAND}'" ;;
         esac
 
-        if [ "${QC_FAIL_ON_ZERO_SCALES}" = "true" ] && [ "${QC_COMMAND}" != "weights" ]; then
-          die "input 'fail-on-zero-scales' is only supported with command='weights'"
+        if [ "${QC_COMMAND}" = "sweep" ]; then
+          if [ -z "${QC_TARGET}" ] && [ -z "${QC_TARGETS_FILE}" ]; then
+            die "command='sweep' requires 'target' or 'targets-file'"
+          fi
+        else
+          if [ -z "${QC_TARGET}" ]; then
+            die "input 'target' must not be empty"
+          fi
+          if [ -n "${QC_TARGETS_FILE}" ]; then
+            die "input 'targets-file' is only supported with command='sweep'"
+          fi
+        fi
+
+        case "${QC_WORKERS}" in
+          ''|*[!0-9]*) die "input 'workers' must be a positive integer, got '${QC_WORKERS}'" ;;
+        esac
+        if [ "$((10#${QC_WORKERS}))" -lt 1 ]; then
+          die "input 'workers' must be >= 1, got '${QC_WORKERS}'"
+        fi
+
+        if [ "${QC_FAIL_ON_ZERO_SCALES}" = "true" ] && [ "${QC_COMMAND}" != "weights" ] && [ "${QC_COMMAND}" != "sweep" ]; then
+          die "input 'fail-on-zero-scales' is only supported with command='weights' or command='sweep'"
         fi
         if [ -n "${QC_COMPARE}" ] && [ "${QC_COMMAND}" != "gate" ] && [ "${QC_COMMAND}" != "fingerprint" ]; then
           die "input 'compare' is only supported with command='gate' or command='fingerprint'"
         fi
-        if [ -n "${QC_MD_OUT}" ] && [ "${QC_COMMAND}" != "gate" ]; then
-          die "input 'md-out' is only supported with command='gate'"
+        if [ -n "${QC_MD_OUT}" ] && [ "${QC_COMMAND}" != "gate" ] && [ "${QC_COMMAND}" != "sweep" ]; then
+          die "input 'md-out' is only supported with command='gate' or command='sweep'"
         fi
         if [ "${QC_OFFLINE}" = "false" ] && [ "${QC_COMMAND}" != "gate" ]; then
           die "input 'offline=false' is only supported with command='gate'"
@@ -169,14 +207,24 @@ runs:
         if [ -n "${QC_MD_OUT}" ] && [ -d "${QC_MD_OUT}" ]; then
           die "input 'md-out' must be a file path, not an existing directory"
         fi
-        if [ -n "${QC_JSON_OUT}" ] && [ -n "${QC_MD_OUT}" ]; then
-          if ! python3 -c '
+        if [ -n "${QC_HTML_OUT}" ] && [ -d "${QC_HTML_OUT}" ]; then
+          die "input 'html-out' must be a file path, not an existing directory"
+        fi
+        if ! python3 -c '
         import os, sys
         from pathlib import Path
-        sys.exit(1 if Path(os.environ["QC_JSON_OUT"]).resolve() == Path(os.environ["QC_MD_OUT"]).resolve() else 0)
+        vals = [os.environ.get(k, "") for k in ("QC_JSON_OUT", "QC_MD_OUT", "QC_HTML_OUT")]
+        seen = set()
+        for raw in vals:
+            if not raw:
+                continue
+            p = Path(raw).resolve()
+            if p in seen:
+                sys.exit(1)
+            seen.add(p)
+        sys.exit(0)
         '; then
-            die "inputs 'json-out' and 'md-out' must not resolve to the same file"
-          fi
+          die "inputs 'json-out', 'md-out', and 'html-out' must not resolve to the same file"
         fi
 
         # Clear any pre-existing output files so a failed run can never leave stale receipts behind.
@@ -185,6 +233,9 @@ runs:
         fi
         if [ -n "${QC_MD_OUT}" ]; then
           rm -f -- "${QC_MD_OUT}"
+        fi
+        if [ -n "${QC_HTML_OUT}" ]; then
+          rm -f -- "${QC_HTML_OUT}"
         fi
 
         base_tmp="${RUNNER_TEMP:-/tmp}"
@@ -212,14 +263,20 @@ runs:
 
         run_json="${out_dir}/receipt.json"
         run_md=""
+        run_html=""
+        if [ -n "${QC_HTML_OUT}" ]; then
+          run_html="${out_dir}/report.html"
+        fi
 
         args=("${QC_COMMAND}")
         if [ "${QC_COMMAND}" = "weights" ]; then
+          args+=("--workers=${QC_WORKERS}")
           if [ "${QC_FAIL_ON_ZERO_SCALES}" = "true" ]; then
             args+=(--fail-on-zero-scales)
           fi
         elif [ "${QC_COMMAND}" = "gate" ]; then
           run_md="${out_dir}/scorecard.md"
+          args+=("--workers=${QC_WORKERS}")
           if [ "${QC_OFFLINE}" = "true" ]; then
             args+=(--offline)
           fi
@@ -231,12 +288,28 @@ runs:
           if [ -n "${QC_COMPARE}" ]; then
             args+=("--compare=${QC_COMPARE}")
           fi
+        elif [ "${QC_COMMAND}" = "sweep" ]; then
+          run_md="${out_dir}/sweep.md"
+          args+=("--workers=${QC_WORKERS}")
+          if [ "${QC_FAIL_ON_ZERO_SCALES}" = "true" ]; then
+            args+=(--fail-on-zero-scales)
+          fi
+          if [ -n "${QC_TARGETS_FILE}" ]; then
+            args+=("--targets-file=${QC_TARGETS_FILE}")
+          fi
+          args+=("--md-out=${run_md}")
         fi
 
         if [ "${QC_STRICT}" = "true" ]; then
           args+=(--strict)
         fi
-        args+=("--json-out=${run_json}" -- "${QC_TARGET}")
+        args+=("--json-out=${run_json}")
+        if [ -n "${run_html}" ]; then
+          args+=("--html-out=${run_html}")
+        fi
+        if [ -n "${QC_TARGET}" ]; then
+          args+=(-- "${QC_TARGET}")
+        fi
 
         set +e
         "$venv_dir/bin/quantcheck" "${args[@]}"
@@ -267,6 +340,13 @@ runs:
           fi
         fi
 
+        final_html_path=""
+        if [ -n "${run_html}" ] && [ -f "${run_html}" ] && [ -s "${run_html}" ]; then
+          mkdir -p -- "$(dirname -- "${QC_HTML_OUT}")"
+          cp -- "${run_html}" "${QC_HTML_OUT}"
+          final_html_path="${QC_HTML_OUT}"
+        fi
+
         status="$(
           QC_RUN_JSON="${run_json}" "$venv_dir/bin/python" -c '
         import json, os
@@ -288,11 +368,12 @@ runs:
             printf 'exit-code=%s\n' "${rc}"
             printf 'json-path=%s\n' "${final_json_path}"
             printf 'md-path=%s\n' "${final_md_path}"
+            printf 'html-path=%s\n' "${final_html_path}"
           } >> "${GITHUB_OUTPUT}"
         fi
 
         if [ "${QC_STEP_SUMMARY}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          if [ "${QC_COMMAND}" = "gate" ] && [ -n "${final_md_path}" ] && [ -f "${final_md_path}" ] && [ -s "${final_md_path}" ]; then
+          if { [ "${QC_COMMAND}" = "gate" ] || [ "${QC_COMMAND}" = "sweep" ]; } && [ -n "${final_md_path}" ] && [ -f "${final_md_path}" ] && [ -s "${final_md_path}" ]; then
             {
               cat -- "${final_md_path}"
               printf '\n'
@@ -333,10 +414,13 @@ runs:
             nf = summary.get("nonfinite_total", 0)
             inv = summary.get("invalid_scales", 0)
             zs = summary.get("zero_scales", 0)
+            sub = summary.get("subnormal_scales", 0)
             details.append(f"nonfinite={nf:,}")
             if inv:
                 details.append(f"invalid_scales={inv:,}")
             details.append(f"zero_scales={zs:,}")
+            if sub:
+                details.append(f"subnormal_scales={sub:,}")
             if "checked_quant_blocks" in summary:
                 qb = summary["checked_quant_blocks"]
                 details.append(f"quant_blocks={qb:,}")

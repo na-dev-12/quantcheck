@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantcheck"
-version = "0.5.0"
+version = "0.6.0"
 description = "Pre-release integrity gate for quantized LLMs: catches nonfinite GPTQ scales, multi-token KL drift, <think> mode leaks, and order collapse."
 readme = "README.md"
 requires-python = ">=3.10"

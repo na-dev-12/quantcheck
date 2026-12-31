@@ -70,14 +70,34 @@ def test_action_yml_has_no_shell_interpolation_or_bare_pypi_install() -> None:
     # Output path hardening: directory rejection, same-path collision guard, stale-receipt cleanup
     assert '[ -d "${QC_JSON_OUT}" ]' in script
     assert '[ -d "${QC_MD_OUT}" ]' in script
+    assert '[ -d "${QC_HTML_OUT}" ]' in script
     assert "must not resolve to the same file" in script
     assert 'rm -f -- "${QC_JSON_OUT}"' in script
     assert 'rm -f -- "${QC_MD_OUT}"' in script
+    assert 'rm -f -- "${QC_HTML_OUT}"' in script
+    assert "html-path=" in script
+    assert "weights|gate|fingerprint|sweep" in script
     assert 'invalid_scales={inv:,}' in script
+    assert 'subnormal_scales={sub:,}' in script
+    assert '10#${QC_WORKERS}' in script
 
     if shutil.which("bash"):
         res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
         assert res.returncode == 0, f"bash -n failed on action.yml script:\n{res.stderr}"
+        # Verify workers validation rejects "0", "00", and non-digits while accepting "08" and "4"
+        workers_snippet = (
+            'die() { exit 2; }\n'
+            'case "${QC_WORKERS}" in\n'
+            "  ''|*[!0-9]*) die ;;\n"
+            'esac\n'
+            'if [ "$((10#${QC_WORKERS}))" -lt 1 ]; then die; fi\n'
+        )
+        for bad_w in ("", "0", "00", "000", "-1", "abc"):
+            r_bad = subprocess.run(["bash", "-c", workers_snippet], env={"QC_WORKERS": bad_w}, check=False)
+            assert r_bad.returncode == 2, f"Expected workers={bad_w!r} to be rejected"
+        for ok_w in ("1", "4", "08", "16"):
+            r_ok = subprocess.run(["bash", "-c", workers_snippet], env={"QC_WORKERS": ok_w}, check=False)
+            assert r_ok.returncode == 0, f"Expected workers={ok_w!r} to be accepted"
 
     # Every inline python -c snippet must be valid Python 3.10 syntax (e.g. no PEP 701 backslashes in f-strings).
     py_snippets = re.findall(r"-c\s+'(.*?)'", script, flags=re.DOTALL)

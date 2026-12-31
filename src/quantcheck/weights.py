@@ -38,13 +38,169 @@ _SCALE_SUFFIXES: tuple[str, ...] = (
     ".weight_scale",
     ".weight_scale_inv",
     ".weight_scale_2",
+    ".weight_global_scale",
+    ".input_global_scale",
     ".input_scale",
     ".scale",
+    ".scale_weight",
+    ".scale_input",
+    ".k_scale",
+    ".v_scale",
+    ".per_expert_scale",
+    "_scales",
 )
+
+_SCALE_EXACT_NAMES: frozenset[str] = frozenset(s[1:] for s in _SCALE_SUFFIXES if s.startswith("."))
 
 
 def _is_scale_tensor_name(name: str) -> bool:
-    return name.endswith(_SCALE_SUFFIXES)
+    return name in _SCALE_EXACT_NAMES or name.endswith(_SCALE_SUFFIXES)
+
+
+def _detect_quant_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Conservatively detect explicit MXFP4 (U8 E8M0) and NVFP4 (UE4M3) declarations in config.json."""
+    if not isinstance(config, dict):
+        return {
+            "mxfp4_e8m0": False,
+            "nvfp4_ue4m3": False,
+            "quant_method": None,
+            "quant_algo": None,
+            "bits": None,
+            "detected": [],
+        }
+
+    sections: list[dict[str, Any]] = []
+    for key in ("quantization_config", "quantization"):
+        val = config.get(key)
+        if isinstance(val, dict):
+            sections.append(val)
+    text_cfg = config.get("text_config")
+    if not sections and isinstance(text_cfg, dict):
+        for key in ("quantization_config", "quantization"):
+            val = text_cfg.get(key)
+            if isinstance(val, dict):
+                sections.append(val)
+
+    mxfp4_e8m0 = False
+    nvfp4_ue4m3 = False
+    quant_method: str | None = None
+    quant_algo: str | None = None
+    bits: int | None = None
+
+    for sec in sections:
+        b = sec.get("bits")
+        if isinstance(b, int) and not isinstance(b, bool) and bits is None:
+            bits = b
+        qm = sec.get("quant_method")
+        if isinstance(qm, str) and qm:
+            if quant_method is None:
+                quant_method = qm
+            qm_l = qm.lower()
+            if qm_l == "mxfp4":
+                mxfp4_e8m0 = True
+            elif qm_l == "nvfp4":
+                nvfp4_ue4m3 = True
+
+        mode = sec.get("mode")
+        if isinstance(mode, str) and mode:
+            mode_l = mode.lower()
+            if quant_method is None:
+                quant_method = f"mlx:{mode}"
+            if mode_l == "mxfp4":
+                mxfp4_e8m0 = True
+            elif mode_l == "nvfp4":
+                nvfp4_ue4m3 = True
+
+        scale_fmt = sec.get("scale_format")
+        if isinstance(scale_fmt, str) and scale_fmt.lower() == "e8m0":
+            mxfp4_e8m0 = True
+
+        qa = sec.get("quant_algo")
+        if isinstance(qa, str) and qa:
+            if quant_algo is None:
+                quant_algo = qa
+            qa_l = qa.lower()
+            if "mxfp4" in qa_l:
+                mxfp4_e8m0 = True
+            if "nvfp4" in qa_l:
+                nvfp4_ue4m3 = True
+
+        fmt = sec.get("format")
+        if isinstance(fmt, str) and fmt:
+            if quant_algo is None:
+                quant_algo = fmt
+            fmt_l = fmt.lower()
+            if "mxfp4" in fmt_l:
+                mxfp4_e8m0 = True
+            if "nvfp4" in fmt_l:
+                nvfp4_ue4m3 = True
+
+        groups = sec.get("config_groups")
+        if isinstance(groups, dict):
+            for grp in groups.values():
+                if not isinstance(grp, dict):
+                    continue
+                g_fmt = str(grp.get("format") or "").lower()
+                if "mxfp4" in g_fmt:
+                    mxfp4_e8m0 = True
+                if "nvfp4" in g_fmt:
+                    nvfp4_ue4m3 = True
+                w_spec = grp.get("weights")
+                if isinstance(w_spec, dict):
+                    w_scale_dt = str(w_spec.get("scale_dtype") or "").lower()
+                    w_scale_fmt = str(w_spec.get("scale_format") or "").lower()
+                    if "e8m0" in w_scale_dt or w_scale_fmt == "e8m0":
+                        mxfp4_e8m0 = True
+                    if (
+                        str(w_spec.get("type") or "").lower() == "float"
+                        and w_spec.get("num_bits") == 4
+                        and w_spec.get("group_size") == 16
+                    ):
+                        nvfp4_ue4m3 = True
+
+        q_layers = sec.get("quantized_layers")
+        if isinstance(q_layers, dict):
+            for layer_cfg in q_layers.values():
+                if not isinstance(layer_cfg, dict):
+                    continue
+                l_algo = str(layer_cfg.get("quant_algo") or "").lower()
+                if "mxfp4" in l_algo:
+                    mxfp4_e8m0 = True
+                if "nvfp4" in l_algo:
+                    nvfp4_ue4m3 = True
+
+        for k, v in sec.items():
+            if k in ("config_groups", "quantized_layers") or not isinstance(v, dict):
+                continue
+            v_mode = str(v.get("mode") or "").lower()
+            if v_mode == "mxfp4":
+                mxfp4_e8m0 = True
+            elif v_mode == "nvfp4":
+                nvfp4_ue4m3 = True
+
+    detected: list[str] = []
+    if mxfp4_e8m0:
+        detected.append("mxfp4_e8m0")
+    if nvfp4_ue4m3:
+        detected.append("nvfp4_ue4m3")
+
+    return {
+        "mxfp4_e8m0": mxfp4_e8m0,
+        "nvfp4_ue4m3": nvfp4_ue4m3,
+        "quant_method": quant_method,
+        "quant_algo": quant_algo,
+        "bits": bits,
+        "detected": detected,
+    }
+
+
+def _extract_tie_word_embeddings(config: dict[str, Any] | None) -> Any:
+    if not isinstance(config, dict):
+        return None
+    val = config.get("tie_word_embeddings")
+    if val is None and isinstance(config.get("text_config"), dict):
+        val = config["text_config"].get("tie_word_embeddings")
+    return val
 
 
 def sha256_file(path: Path) -> str:
@@ -53,6 +209,29 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_MAX_LOCAL_INDEX_BYTES = 64 * 1024 * 1024
+
+
+def _validate_local_index_shard_path(path_str: Any) -> str:
+    """Validate a relative .safetensors filename inside a local checkpoint directory."""
+    if not isinstance(path_str, str) or not path_str:
+        raise ValueError(f"invalid shard filename in model.safetensors.index.json: {path_str!r}")
+    if "\\" in path_str or "://" in path_str or "?" in path_str or "#" in path_str:
+        raise ValueError(f"unsafe shard path in model.safetensors.index.json: {path_str!r}")
+    if path_str.startswith("/") or path_str.startswith("~"):
+        raise ValueError(f"absolute or home-relative shard path in model.safetensors.index.json: {path_str!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path_str):
+        raise ValueError(f"control character in shard path in model.safetensors.index.json: {path_str!r}")
+    parts = path_str.split("/")
+    for part in parts:
+        if part in ("", ".", "..") or ":" in part:
+            raise ValueError(f"path traversal or invalid segment in model.safetensors.index.json: {path_str!r}")
+    normalized = "/".join(parts)
+    if not normalized.endswith(".safetensors"):
+        raise ValueError(f"expected .safetensors shard filename in model.safetensors.index.json, got: {path_str!r}")
+    return normalized
 
 
 def _load_json_reject_dupes(raw: bytes) -> dict[str, Any]:
@@ -87,6 +266,8 @@ def _scan_float_bytes(
     dtype: str,
     is_scale: bool,
     chunk_elems: int = 4_194_304,
+    *,
+    nvfp4_unsigned_scale: bool = False,
 ) -> dict[str, int]:
     """Scan BF16/F16/F32/F64/F8_E4M3/F8_E5M2/F8_E8M0 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal."""
     out = {
@@ -98,16 +279,31 @@ def _scan_float_bytes(
         "subnormal": 0,
     }
     if dtype == "F8_E4M3":
-        # OCP FP8 E4M3FN: sign(1), exp(4), mant(3). 0x7F and 0xFF are NaN; there is no Inf.
-        for start in range(0, buf.size, chunk_elems):
-            x = buf[start : start + chunk_elems]
-            ax = x & np.uint8(0x7F)
-            out["nan"] += int(np.count_nonzero(ax == np.uint8(0x7F)))
-            if is_scale:
-                is_zero_exp = (ax & np.uint8(0x78)) == 0
-                if np.any(is_zero_exp):
-                    out["zero"] += int(np.count_nonzero(ax == 0))
-                    out["subnormal"] += int(np.count_nonzero(is_zero_exp & ((ax & np.uint8(0x07)) != 0)))
+        if is_scale and nvfp4_unsigned_scale:
+            # NVFP4 unsigned UE4M3 scale: 0x7F/0xFF are NaN, 0x80..0xFE have an invalid sign bit, 0x00 zero, 0x01..0x07 subnormal.
+            out["invalid_sign"] = 0
+            for start in range(0, buf.size, chunk_elems):
+                x = buf[start : start + chunk_elems]
+                is_nan = (x & np.uint8(0x7F)) == np.uint8(0x7F)
+                is_neg_non_nan = ((x & np.uint8(0x80)) != 0) & (~is_nan)
+                is_valid_unsigned = (x & np.uint8(0x80)) == 0
+                out["nan"] += int(np.count_nonzero(is_nan))
+                out["invalid_sign"] += int(np.count_nonzero(is_neg_non_nan))
+                out["zero"] += int(np.count_nonzero(x == np.uint8(0x00)))
+                out["subnormal"] += int(
+                    np.count_nonzero(is_valid_unsigned & (x > np.uint8(0x00)) & (x < np.uint8(0x08)))
+                )
+        else:
+            # OCP FP8 E4M3FN: sign(1), exp(4), mant(3). 0x7F and 0xFF are NaN; there is no Inf.
+            for start in range(0, buf.size, chunk_elems):
+                x = buf[start : start + chunk_elems]
+                ax = x & np.uint8(0x7F)
+                out["nan"] += int(np.count_nonzero(ax == np.uint8(0x7F)))
+                if is_scale:
+                    is_zero_exp = (ax & np.uint8(0x78)) == 0
+                    if np.any(is_zero_exp):
+                        out["zero"] += int(np.count_nonzero(ax == 0))
+                        out["subnormal"] += int(np.count_nonzero(is_zero_exp & ((ax & np.uint8(0x07)) != 0)))
     elif dtype == "F8_E5M2":
         # OCP/IEEE FP8 E5M2: sign(1), exp(5), mant(2). 0x7C/+Inf, 0xFC/-Inf, 0x7D..0x7F & 0xFD..0xFF NaN.
         for start in range(0, buf.size, chunk_elems):
@@ -224,6 +420,8 @@ def _count_constant_4bit_groups(
     """
     if len(weight_shape) != 2 or len(scales_shape) != 2:
         return 0, 0, 0
+    if scales_dtype is not None and scales_dtype not in ("BF16", "F16", "F32"):
+        return 0, 0, 0
     rows, packed_cols = weight_shape
     s_rows, n_groups = scales_shape
     if rows != s_rows or n_groups <= 0 or packed_cols % n_groups != 0:
@@ -245,10 +443,13 @@ def _count_constant_4bit_groups(
         all_same = np.all(blk == rep_word[:, :, None], axis=2)
         if not np.any(all_same):
             continue
-        if s_view is not None and b_view is not None and scales_dtype is not None and biases_dtype is not None:
+        if s_view is not None and scales_dtype is not None:
             sc = _slice_to_f32(s_view[r0:r1], scales_dtype)
-            bi = _slice_to_f32(b_view[r0:r1], biases_dtype)
-            decoded = sc * first_nib.astype(np.float32) + bi
+            if b_view is not None and biases_dtype is not None:
+                bi = _slice_to_f32(b_view[r0:r1], biases_dtype)
+                decoded = sc * first_nib.astype(np.float32) + bi
+            else:
+                decoded = sc * first_nib.astype(np.float32)
             is_zero = all_same & ((sc == 0.0) | (decoded == 0.0))
             all_zero_const += int(np.count_nonzero(is_zero))
             nonzero_const += int(np.count_nonzero(all_same & (~is_zero)))
@@ -275,6 +476,7 @@ def audit_weights(
     fail_on_zero_scales: bool = False,
     max_nonzero_constant_group_ratio: float = 0.01,
     token: str | None = None,
+    workers: int = 4,
 ) -> dict[str, Any]:
     """Audit weights across local safetensors, local GGUF v2/v3, or remote hf:// / http(s):// URIs."""
     target_str = str(target)
@@ -287,6 +489,7 @@ def audit_weights(
             target_str,
             token=token,
             fail_on_zero_scales=fail_on_zero_scales,
+            workers=workers,
         )
 
     target_path = Path(target_str)
@@ -313,6 +516,7 @@ def audit_weights(
     total_payload_bytes = 0
     dtype_counts: dict[str, int] = {}
     nonfinite_tensors: dict[str, dict[str, int]] = {}
+    invalid_scale_tensors: dict[str, dict[str, Any]] = {}
     zero_scale_tensors: dict[str, dict[str, int]] = {}
     subnormal_scale_tensors: dict[str, dict[str, int]] = {}
     constant_group_tensors: dict[str, dict[str, int]] = {}
@@ -320,11 +524,13 @@ def audit_weights(
     shard_summaries: list[dict[str, Any]] = []
     all_tensor_names: set[str] = set()
     seen_tensor_keys: set[str] = set()
+    tensor_owners: dict[str, list[str]] = {}
 
     total_nonfinite = 0
     total_nan = 0
     total_pos_inf = 0
     total_neg_inf = 0
+    total_invalid_scales = 0
     total_zero_scales = 0
     total_subnormal_scales = 0
     total_scale_elements = 0
@@ -333,9 +539,19 @@ def audit_weights(
     total_checked_groups = 0
     layout_errors: list[str] = []
 
-    quant_cfg = config.get("quantization") or {}
+    quant_info = _detect_quant_config(config)
+    inferred_scale_formats: dict[str, str] = {}
+    quant_cfg = config.get("quantization")
+    if not isinstance(quant_cfg, dict):
+        quant_cfg = config.get("quantization_config")
+    if not isinstance(quant_cfg, dict) and isinstance(config.get("text_config"), dict):
+        tc = config["text_config"]
+        quant_cfg = tc.get("quantization") if isinstance(tc.get("quantization"), dict) else tc.get("quantization_config")
+    if not isinstance(quant_cfg, dict):
+        quant_cfg = {}
     default_bits = quant_cfg.get("bits")
     default_group_size = quant_cfg.get("group_size")
+    default_mode = quant_cfg.get("mode")
 
     for shard in shard_paths:
         data_offset, raw_header, metadata, header = read_safetensors_header(shard)
@@ -366,6 +582,7 @@ def audit_weights(
 
         for name, spec in header.items():
             all_tensor_names.add(name)
+            tensor_owners.setdefault(name, []).append(shard.name)
             total_tensors += 1
             if name not in seen_tensor_keys:
                 t_key = name
@@ -385,22 +602,45 @@ def audit_weights(
                 tensor_hashes[t_key] = hashlib.sha256(buf.tobytes()).hexdigest()
 
             is_scale = _is_scale_tensor_name(name)
+            scan_dtype: str | None = None
+            use_nvfp4_ue4m3 = False
             if dtype in FLOAT_DTYPES:
-                stats = _scan_float_bytes(buf, dtype, is_scale=is_scale)
+                scan_dtype = dtype
+                if dtype == "F8_E4M3" and is_scale and quant_info["nvfp4_ue4m3"]:
+                    use_nvfp4_ue4m3 = True
+                    inferred_scale_formats["F8_E4M3"] = "UE4M3"
+            elif dtype == "U8" and is_scale and quant_info["mxfp4_e8m0"]:
+                scan_dtype = "F8_E8M0"
+                inferred_scale_formats["U8"] = "F8_E8M0"
+
+            if scan_dtype is not None:
+                if use_nvfp4_ue4m3:
+                    stats = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale, nvfp4_unsigned_scale=True)
+                else:
+                    stats = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale)
+                n_elem = math.prod(spec["shape"])
                 if stats["nonfinite"] > 0:
                     nonfinite_tensors[t_key] = {
                         "nonfinite": stats["nonfinite"],
                         "nan": stats["nan"],
                         "pos_inf": stats["pos_inf"],
                         "neg_inf": stats["neg_inf"],
-                        "size": math.prod(spec["shape"]),
+                        "size": n_elem,
                     }
                     total_nonfinite += stats["nonfinite"]
                     total_nan += stats["nan"]
                     total_pos_inf += stats["pos_inf"]
                     total_neg_inf += stats["neg_inf"]
+                inv_sign = stats.get("invalid_sign", 0)
+                if inv_sign > 0:
+                    invalid_scale_tensors[t_key] = {
+                        "invalid_sign_scales": inv_sign,
+                        "size": n_elem,
+                        "dtype": dtype,
+                        "format": "UE4M3",
+                    }
+                    total_invalid_scales += inv_sign
                 if is_scale:
-                    n_elem = math.prod(spec["shape"])
                     total_scale_elements += n_elem
                     if stats["zero"] > 0:
                         zero_scale_tensors[t_key] = {
@@ -422,14 +662,20 @@ def audit_weights(
                 if scales_key in header:
                     w_shape = spec["shape"]
                     s_shape = header[scales_key]["shape"]
-                    gs = default_group_size
-                    if prefix in quant_cfg and isinstance(quant_cfg[prefix], dict):
-                        gs = quant_cfg[prefix].get("group_size", gs)
-                    bits = default_bits
-                    if prefix in quant_cfg and isinstance(quant_cfg[prefix], dict):
-                        bits = quant_cfg[prefix].get("bits", bits)
+                    s_dtype = header[scales_key]["dtype"]
+                    layer_qcfg = quant_cfg.get(prefix) if isinstance(quant_cfg.get(prefix), dict) else None
+                    gs = layer_qcfg.get("group_size", default_group_size) if layer_qcfg is not None else default_group_size
+                    bits = layer_qcfg.get("bits", default_bits) if layer_qcfg is not None else default_bits
+                    raw_mode = layer_qcfg.get("mode", default_mode) if layer_qcfg is not None else default_mode
+                    mode = raw_mode.lower() if isinstance(raw_mode, str) else raw_mode
                     is_4bit = False
-                    if len(w_shape) == 2 and len(s_shape) == 2 and s_shape[1] > 0:
+                    if (
+                        mode in (None, "affine")
+                        and s_dtype in ("BF16", "F16", "F32")
+                        and len(w_shape) == 2
+                        and len(s_shape) == 2
+                        and s_shape[1] > 0
+                    ):
                         if bits == 4:
                             is_4bit = True
                         elif bits is None and gs and (w_shape[1] * 32 == s_shape[1] * gs * 4):
@@ -448,7 +694,7 @@ def audit_weights(
                         nz_c, z_c, tg = _count_constant_4bit_groups(
                             buf,
                             s_buf,
-                            header[scales_key]["dtype"],
+                            s_dtype,
                             b_buf,
                             b_dtype,
                             w_shape,
@@ -477,7 +723,82 @@ def audit_weights(
             }
         )
 
-    tie_declared = config.get("tie_word_embeddings")
+    # Validate local model.safetensors.index.json strictly against already-discovered shards (never open paths outside target_path).
+    index_verified = False
+    index_path = (target_path / "model.safetensors.index.json") if target_path.is_dir() else None
+    if index_path is not None and index_path.is_file():
+        index_errors: list[str] = []
+        discovered_shards = {s.name for s in shard_paths}
+        valid_weight_map: dict[str, str] = {}
+        raw_index: bytes | None = None
+        try:
+            idx_size = index_path.stat().st_size
+            if idx_size > _MAX_LOCAL_INDEX_BYTES:
+                raise ValueError(
+                    f"model.safetensors.index.json size {idx_size} exceeds maximum allowed {_MAX_LOCAL_INDEX_BYTES} bytes"
+                )
+            raw_index = index_path.read_bytes()
+            idx_obj = _load_json_reject_dupes(raw_index)
+            if not isinstance(idx_obj, dict):
+                raise ValueError("model.safetensors.index.json must be a JSON object")
+            raw_wm = idx_obj.get("weight_map")
+            if not isinstance(raw_wm, dict) or not raw_wm:
+                raise ValueError("model.safetensors.index.json must contain a non-empty 'weight_map' object")
+            for t_name, shard_file in raw_wm.items():
+                if not isinstance(t_name, str) or not t_name:
+                    index_errors.append(f"invalid tensor key in model.safetensors.index.json: {t_name!r}")
+                    continue
+                try:
+                    safe_shard = _validate_local_index_shard_path(shard_file)
+                except ValueError as exc:
+                    index_errors.append(str(exc))
+                    continue
+                valid_weight_map[t_name] = safe_shard
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            index_errors.append(f"invalid model.safetensors.index.json: {exc}")
+
+        if valid_weight_map:
+            missing_shards = sorted(s for s in set(valid_weight_map.values()) if s not in discovered_shards)
+            for s in missing_shards:
+                index_errors.append(f"missing shard listed in model.safetensors.index.json: {s}")
+
+            for t_name, owners in sorted(tensor_owners.items()):
+                if len(owners) > 1:
+                    index_errors.append(f"duplicate tensor key across shards: {t_name} in {', '.join(owners)}")
+
+            expected_keys = set(valid_weight_map.keys())
+            missing_keys = sorted(
+                k for k in expected_keys if k not in all_tensor_names and valid_weight_map[k] in discovered_shards
+            )
+            extra_keys = sorted(all_tensor_names - expected_keys)
+            wrong_shard = []
+            for k in sorted(expected_keys & all_tensor_names):
+                owners = tensor_owners[k]
+                if len(owners) == 1 and owners[0] != valid_weight_map[k]:
+                    wrong_shard.append(f"{k} (index={valid_weight_map[k]}, actual={owners[0]})")
+                elif len(owners) > 1 and valid_weight_map[k] not in owners:
+                    wrong_shard.append(f"{k} (index={valid_weight_map[k]}, actual={','.join(owners)})")
+
+            if missing_keys:
+                sample = ", ".join(missing_keys[:5])
+                index_errors.append(
+                    f"model.safetensors.index.json lists {len(missing_keys)} missing tensor(s) (e.g. {sample})"
+                )
+            if extra_keys:
+                sample = ", ".join(extra_keys[:5])
+                index_errors.append(
+                    f"shards contain {len(extra_keys)} tensor(s) absent from model.safetensors.index.json (e.g. {sample})"
+                )
+            if wrong_shard:
+                sample = ", ".join(wrong_shard[:5])
+                index_errors.append(
+                    f"{len(wrong_shard)} tensor(s) located in a different shard than model.safetensors.index.json ({sample})"
+                )
+
+        layout_errors.extend(index_errors)
+        index_verified = len(index_errors) == 0
+
+    tie_declared = _extract_tie_word_embeddings(config)
     has_lm_head = any(n.startswith("lm_head.") for n in all_tensor_names)
     tied_head_warning = bool(tie_declared is True and has_lm_head)
 
@@ -491,6 +812,12 @@ def audit_weights(
         reasons.append(
             f"{total_nonfinite:,} nonfinite value(s) across {len(nonfinite_tensors)} tensor(s) "
             f"(nan={total_nan:,}, +inf={total_pos_inf:,}, -inf={total_neg_inf:,})"
+        )
+    if total_invalid_scales > 0:
+        status = "FAIL"
+        reasons.append(
+            f"{total_invalid_scales:,} invalid NVFP4 unsigned UE4M3 scale(s) with sign bit set across "
+            f"{len(invalid_scale_tensors)} tensor(s)"
         )
     if total_zero_scales > 0:
         if fail_on_zero_scales:
@@ -535,18 +862,25 @@ def audit_weights(
         "format": "safetensors",
         "status": status,
         "target": str(target_path),
+        "index_verified": index_verified,
         "reasons": reasons,
+        "quant_config_detected": quant_info,
         "summary": {
             "shards": len(shard_paths),
+            "index_verified": index_verified,
             "tensor_count": total_tensors,
             "file_bytes": total_file_bytes,
             "payload_bytes": total_payload_bytes,
             "dtype_counts": dtype_counts,
+            "quant_config_detected": quant_info["detected"],
+            "inferred_scale_formats": inferred_scale_formats,
             "nonfinite_tensors": len(nonfinite_tensors),
             "nonfinite_total": total_nonfinite,
             "nan_total": total_nan,
             "pos_inf_total": total_pos_inf,
             "neg_inf_total": total_neg_inf,
+            "invalid_scales": total_invalid_scales,
+            "invalid_scale_tensors": len(invalid_scale_tensors),
             "scale_elements": total_scale_elements,
             "zero_scales": total_zero_scales,
             "zero_scale_tensors": len(zero_scale_tensors),
@@ -563,6 +897,7 @@ def audit_weights(
         "shards": shard_summaries,
         "layout_errors": layout_errors,
         "nonfinite_detail": nonfinite_tensors,
+        "invalid_scale_detail": invalid_scale_tensors,
         "zero_scale_detail": zero_scale_tensors,
         "subnormal_scale_detail": subnormal_scale_tensors,
         "constant_group_detail": constant_group_tensors,

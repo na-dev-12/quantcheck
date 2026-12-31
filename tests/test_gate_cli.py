@@ -433,3 +433,45 @@ def test_render_markdown_scorecard_sanitizes_newlines_backticks_and_html_tags() 
     # Heading and primary shard code spans must not break on backticks or newlines.
     assert "## quantcheck Pre-Release Gate — `bad\u2019name ## injected`" in md
     assert "Primary shard:** `shard\u20190 .safetensors`" in md
+
+
+def test_cli_weights_operational_error_emits_error_json_and_exits_2(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    j_out = tmp_path / "missing.json"
+    h_out = tmp_path / "missing.html"
+    rc = main(["weights", str(tmp_path / "does_not_exist"), "--json-out", str(j_out), "--html-out", str(h_out)])
+    assert rc == 2
+    rec = json.loads(j_out.read_text(encoding="utf-8"))
+    assert rec["status"] == "ERROR"
+    assert rec["gate"] == "weights"
+    assert "FileNotFoundError" in rec["error"]
+    assert h_out.read_text(encoding="utf-8").lstrip().startswith("<!DOCTYPE html>")
+
+    class _Http200Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"hello"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Http200Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        j_out2 = tmp_path / "http200.json"
+        rc2 = main(["weights", f"http://127.0.0.1:{port}/model.safetensors", "--json-out", str(j_out2)])
+        assert rc2 == 2
+        rec2 = json.loads(j_out2.read_text(encoding="utf-8"))
+        assert rec2["status"] == "ERROR"
+        assert "RuntimeError" in rec2["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

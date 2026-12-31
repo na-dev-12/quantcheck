@@ -409,3 +409,286 @@ def test_remote_recognizes_weight_scale_2_as_scale_tensor() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _make_raw_st(tensors: dict[str, tuple[str, list[int], bytes]], metadata: dict[str, str] | None = None) -> bytes:
+    header: dict[str, object] = {}
+    if metadata is not None:
+        header["__metadata__"] = metadata
+    payload = bytearray()
+    for name, (dtype, shape, raw) in tensors.items():
+        lo = len(payload)
+        payload.extend(raw)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [lo, len(payload)]}
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(hb)) + hb + bytes(payload)
+
+
+class _RepoRangeHandler(BaseHTTPRequestHandler):
+    files: dict[str, bytes] = {}
+    requested_paths: list[str] = []
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.requested_paths.append(self.path)
+        data = self.files.get(self.path)
+        if data is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            lo_s, hi_s = rng[len("bytes=") :].split("-", 1)
+            lo = int(lo_s)
+            hi = int(hi_s) if hi_s else len(data) - 1
+            chunk = data[lo : hi + 1]
+            self.send_response(206)
+            self.send_header("ETag", f'"etag-{len(data)}"')
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return
+
+
+def test_remote_multishard_index_traversal_mxfp4_nvfp4_and_tied_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    import quantcheck.remote as remote_mod
+
+    big_u8 = bytes([0xAA] * 131_072)
+    s1 = _make_raw_st(
+        {
+            "model.layers.0.mlp.experts.down_proj_blocks": ("U8", [131_072], big_u8),
+            "model.layers.0.mlp.experts.down_proj_scales": ("U8", [4], bytes([0x7F, 0x80, 0x7A, 0x81])),
+        }
+    )
+    s2 = _make_raw_st(
+        {
+            "model.layers.1.mlp.experts.gate_up_proj_blocks": ("U8", [131_072], big_u8),
+            "model.layers.1.mlp.experts.gate_up_proj_scales": ("U8", [4], bytes([0x7F, 0xFF, 0x00, 0x80])),
+            "lm_head.weight": ("BF16", [4], struct.pack("<4H", 0x3F80, 0x3F80, 0x3F80, 0x3F80)),
+        }
+    )
+    index_json = json.dumps(
+        {
+            "weight_map": {
+                "model.layers.1.mlp.experts.gate_up_proj_blocks": "model-00002-of-00002.safetensors",
+                "model.layers.1.mlp.experts.gate_up_proj_scales": "model-00002-of-00002.safetensors",
+                "lm_head.weight": "model-00002-of-00002.safetensors",
+                "model.layers.0.mlp.experts.down_proj_blocks": "model-00001-of-00002.safetensors",
+                "model.layers.0.mlp.experts.down_proj_scales": "model-00001-of-00002.safetensors",
+            }
+        }
+    ).encode("utf-8")
+    cfg_json = json.dumps(
+        {
+            "tie_word_embeddings": True,
+            "quantization_config": {"quant_method": "mxfp4"},
+        }
+    ).encode("utf-8")
+
+    # NVFP4 repo with negative UE4M3 sign bit
+    nv_s1 = _make_raw_st(
+        {
+            "layer.weight": ("U8", [131_072], big_u8),
+            "layer.weight_scale": ("F8_E4M3", [4], bytes([0x38, 0x90, 0x38, 0x38])),
+            "layer.weight_global_scale": ("F32", [1], struct.pack("<f", 2.0)),
+        }
+    )
+    nv_cfg = json.dumps(
+        {
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "config_groups": {
+                    "group_0": {
+                        "format": "nvfp4-pack-quantized",
+                        "weights": {"type": "float", "num_bits": 4, "group_size": 16},
+                    }
+                },
+            }
+        }
+    ).encode("utf-8")
+
+    _RepoRangeHandler.requested_paths = []
+    _RepoRangeHandler.files = {
+        "/org/mxfp4-repo/resolve/deadbeef/config.json": cfg_json,
+        "/org/mxfp4-repo/resolve/deadbeef/model.safetensors.index.json": index_json,
+        "/org/mxfp4-repo/resolve/deadbeef/model-00001-of-00002.safetensors": s1,
+        "/org/mxfp4-repo/resolve/deadbeef/model-00002-of-00002.safetensors": s2,
+        # Single-file fallback repo (no index.json) with NVFP4 config
+        "/org/nvfp4-single/resolve/cafe1234/config.json": nv_cfg,
+        "/org/nvfp4-single/resolve/cafe1234/model.safetensors": nv_s1,
+        # Explicit subpath single file that still loads repo-root config.json
+        "/org/nvfp4-single/resolve/cafe1234/sub/custom.safetensors": nv_s1,
+    }
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RepoRangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    monkeypatch.setattr(remote_mod, "_HF_BASE_URL", f"http://127.0.0.1:{port}")
+    try:
+        res = audit_remote_safetensors("hf://org/mxfp4-repo@deadbeef", workers=2)
+        assert res["format"] == "safetensors_remote"
+        assert res["status"] == "FAIL"
+        assert res["index_verified"] is True
+        assert res["object_identity_verified"] is True
+        assert [s["file"] for s in res["shards"]] == [
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+        ]
+        assert res["summary"]["inferred_scale_formats"] == {"U8": "F8_E8M0"}
+        assert res["summary"]["nan_total"] == 1
+        assert res["summary"]["subnormal_scales"] == 1
+        assert res["summary"]["has_lm_head_tensor"] is True
+        assert res["summary"]["tie_word_embeddings"] is True
+        assert res["summary"]["downloaded_fraction"] < 0.05
+        assert any("tie_word_embeddings=true" in r for r in res["reasons"])
+
+        # Fallback to model.safetensors when index.json is 404 + NVFP4 UE4M3 sign bit FAIL
+        nv_res = audit_remote_safetensors("hf://org/nvfp4-single@cafe1234", workers=2)
+        assert nv_res["status"] == "FAIL"
+        assert nv_res["index_verified"] is False
+        assert nv_res["summary"]["invalid_scales"] == 1
+        assert nv_res["summary"]["inferred_scale_formats"] == {"F8_E4M3": "UE4M3"}
+        assert "layer.weight_scale" in nv_res["invalid_scale_detail"]
+
+        # Explicit file URI also loads repo-root config.json for NVFP4 UE4M3 detection
+        nv_sub = audit_remote_safetensors("hf://org/nvfp4-single/sub/custom.safetensors@cafe1234")
+        assert nv_sub["status"] == "FAIL"
+        assert nv_sub["summary"]["invalid_scales"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_index_rejects_path_traversal_duplicates_and_missing_shards(monkeypatch: pytest.MonkeyPatch) -> None:
+    import quantcheck.remote as remote_mod
+
+    s1 = _make_raw_st({"dup.scales": ("BF16", [2], struct.pack("<2H", 0x3F80, 0x3F80))})
+    s2 = _make_raw_st({"dup.scales": ("BF16", [2], struct.pack("<2H", 0x3F80, 0x3F80))})
+
+    bad_indices = [
+        {"weight_map": {"a": "../escape.safetensors"}},
+        {"weight_map": {"a": "/abs/model.safetensors"}},
+        {"weight_map": {"a": "sub\\win.safetensors"}},
+        {"weight_map": {"a": "https://evil.example/a.safetensors"}},
+    ]
+
+    _RepoRangeHandler.requested_paths = []
+    _RepoRangeHandler.files = {
+        "/org/dup/resolve/main/model.safetensors.index.json": json.dumps(
+            {"weight_map": {"dup.scales": "a.safetensors", "other.scales": "b.safetensors"}}
+        ).encode(),
+        "/org/dup/resolve/main/a.safetensors": s1,
+        "/org/dup/resolve/main/b.safetensors": s2,
+        "/org/missing/resolve/main/model.safetensors.index.json": json.dumps(
+            {"weight_map": {"dup.scales": "a.safetensors", "m.scales": "missing.safetensors"}}
+        ).encode(),
+        "/org/missing/resolve/main/a.safetensors": s1,
+    }
+    for i, idx_obj in enumerate(bad_indices):
+        _RepoRangeHandler.files[f"/org/trav{i}/resolve/main/model.safetensors.index.json"] = json.dumps(idx_obj).encode()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RepoRangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    monkeypatch.setattr(remote_mod, "_HF_BASE_URL", f"http://127.0.0.1:{port}")
+    try:
+        # Path traversal must raise ValueError BEFORE attempting any shard download
+        for i in range(len(bad_indices)):
+            before = len(_RepoRangeHandler.requested_paths)
+            with pytest.raises(ValueError):
+                audit_remote_safetensors(f"hf://org/trav{i}@main")
+            added = _RepoRangeHandler.requested_paths[before:]
+            assert all(not p.endswith(".safetensors") for p in added)
+
+        # Duplicate tensor key across shards fails and marks index_verified=False
+        dup_res = audit_remote_safetensors("hf://org/dup@main", workers=2)
+        assert dup_res["status"] == "FAIL"
+        assert dup_res["index_verified"] is False
+        assert any("duplicate tensor key across shards" in e for e in dup_res["layout_errors"])
+
+        # Missing shard listed in index fails cleanly with index_verified=False
+        miss_res = audit_remote_safetensors("hf://org/missing@main", workers=2)
+        assert miss_res["status"] == "FAIL"
+        assert miss_res["index_verified"] is False
+        assert any("missing shard" in e for e in miss_res["layout_errors"])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_rejects_header_len_exceeding_total_size_before_second_fetch() -> None:
+    # 64-byte file whose 8-byte header length claims 1024 bytes (> total_size)
+    corrupt_blob = struct.pack("<Q", 1024) + b"x" * 56
+    _RepoRangeHandler.requested_paths = []
+    _RepoRangeHandler.files = {"/bad_hdr.safetensors": corrupt_blob}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RepoRangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(ValueError, match="exceeds remote file size"):
+            audit_remote_safetensors(f"http://127.0.0.1:{port}/bad_hdr.safetensors")
+        assert len(_RepoRangeHandler.requested_paths) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_multishard_reports_secondary_findings_alongside_layout_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import quantcheck.remote as remote_mod
+
+    s1 = _make_raw_st(
+        {
+            "layer.weight_scale": ("F8_E4M3", [4], bytes([0x38, 0x7F, 0x90, 0x38])),  # 1 NaN + 1 invalid NVFP4 sign bit
+            "lm_head.weight": ("BF16", [2], struct.pack("<2H", 0x3F80, 0x3F80)),
+        }
+    )
+    cfg = json.dumps(
+        {
+            "tie_word_embeddings": True,
+            "quantization_config": {"quant_method": "nvfp4"},
+        }
+    ).encode("utf-8")
+    idx = json.dumps(
+        {
+            "weight_map": {
+                "layer.weight_scale": "shard1.safetensors",
+                "lm_head.weight": "shard1.safetensors",
+                "other.scales": "missing_shard2.safetensors",
+            }
+        }
+    ).encode("utf-8")
+
+    _RepoRangeHandler.requested_paths = []
+    _RepoRangeHandler.files = {
+        "/org/combo/resolve/main/config.json": cfg,
+        "/org/combo/resolve/main/model.safetensors.index.json": idx,
+        "/org/combo/resolve/main/shard1.safetensors": s1,
+    }
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RepoRangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    monkeypatch.setattr(remote_mod, "_HF_BASE_URL", f"http://127.0.0.1:{port}")
+    try:
+        res = audit_remote_safetensors("hf://org/combo@main", workers=2)
+        assert res["status"] == "FAIL"
+        assert res["index_verified"] is False
+        reasons_joined = "\n".join(res["reasons"])
+        assert "layout/index error(s)" in reasons_joined
+        assert "nonfinite value(s)" in reasons_joined
+        assert "invalid NVFP4 unsigned UE4M3" in reasons_joined
+        assert "tie_word_embeddings=true" in reasons_joined
+    finally:
+        server.shutdown()
+        server.server_close()
+
+

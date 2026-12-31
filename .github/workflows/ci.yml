@@ -163,6 +163,12 @@ jobs:
           write_st(dir_a / "0.safetensors", matrix("x", 1.0) | matrix("y", 1.0))
           write_st(dir_b / "0.safetensors", matrix("x", 1.0))
           write_st(dir_b / "1.safetensors", matrix("y", 2.0))
+
+          # 5. Targets file for local sweep action test
+          (root / "targets.txt").write_text(
+              f"# local sweep targets\n{root / 'clean.safetensors'}\n{root / 'clean.gguf'}\n",
+              encoding="utf-8",
+          )
           PY
 
       - name: Action on clean GGUF IQ1_M with setup-python=false (raw runner Python, expect PASS, exit 0)
@@ -230,6 +236,18 @@ jobs:
           target: ${{ runner.temp }}/qc-fixtures/safe ; $(touch qc_pwned_marker) file.safetensors
           strict: "true"
 
+      - name: Action sweep with targets-file, workers, md-out, and html-out (expect PASS, exit 0)
+        id: sweep_local
+        uses: ./
+        with:
+          command: sweep
+          targets-file: ${{ runner.temp }}/qc-fixtures/targets.txt
+          workers: "2"
+          strict: "true"
+          json-out: ${{ runner.temp }}/qc-sweep.json
+          md-out: ${{ runner.temp }}/qc-sweep.md
+          html-out: ${{ runner.temp }}/qc-sweep.html
+
       - name: Verify action outcomes, outputs, and receipts
         env:
           CLEAN_ST_STATUS: ${{ steps.clean_st.outputs.status }}
@@ -254,6 +272,11 @@ jobs:
           DASH_RC: ${{ steps.dash_st.outputs.exit-code }}
           META_STATUS: ${{ steps.metachar_st.outputs.status }}
           META_RC: ${{ steps.metachar_st.outputs.exit-code }}
+          SWEEP_STATUS: ${{ steps.sweep_local.outputs.status }}
+          SWEEP_RC: ${{ steps.sweep_local.outputs.exit-code }}
+          SWEEP_JSON: ${{ steps.sweep_local.outputs.json-path }}
+          SWEEP_MD: ${{ steps.sweep_local.outputs.md-path }}
+          SWEEP_HTML: ${{ steps.sweep_local.outputs.html-path }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -293,5 +316,19 @@ jobs:
           assert os.environ["META_STATUS"] == "PASS"
           assert os.environ["META_RC"] == "0"
           assert not Path("qc_pwned_marker").exists()
-          print("All 8 GitHub Action end-to-end assertions passed.")
+
+          assert os.environ["SWEEP_STATUS"] == "PASS"
+          assert os.environ["SWEEP_RC"] == "0"
+          assert os.environ["SWEEP_JSON"].endswith("qc-sweep.json")
+          assert os.environ["SWEEP_MD"].endswith("qc-sweep.md")
+          assert os.environ["SWEEP_HTML"].endswith("qc-sweep.html")
+          sweep_rec = json.loads(Path(os.environ["SWEEP_JSON"]).read_text())
+          assert sweep_rec["gate"] == "sweep"
+          assert sweep_rec["overall_status"] == "PASS"
+          assert sweep_rec["summary"]["total_targets"] == 2
+          assert "quantcheck Hub Sweep" in Path(os.environ["SWEEP_MD"]).read_text()
+          sweep_html = Path(os.environ["SWEEP_HTML"]).read_text()
+          assert sweep_html.lstrip().startswith("<!DOCTYPE html>")
+          assert "qc-sweep-tbody" in sweep_html
+          print("All 9 GitHub Action end-to-end assertions passed.")
           PY

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Sequence
 
@@ -15,10 +17,12 @@ from .batch import audit_batch_mlx, run_kernel_microprobes_mlx
 from .chat import audit_chat_mlx, audit_chat_openai_api, audit_chat_trace, load_prompts_tsv
 from .fingerprint import audit_fingerprint
 from .gate import render_markdown_scorecard, run_release_gate
+from .html_report import render_html_report
 from .kl import audit_kl_mlx
 from .memory import audit_memory_files
 from .order import audit_order_mlx, audit_order_openai_api, audit_order_trace
 from .probes import DEFAULT_CHAT_PROBES, DEFAULT_MCQ_PROBES
+from .sweep import load_targets_file, render_sweep_markdown, run_sweep
 from .weights import audit_weights
 
 _FAIL_STATUSES = frozenset({"FAIL", "ERROR", "UNSUPPORTED"})
@@ -72,9 +76,24 @@ def _exit_code(status: str, strict: bool = False) -> int:
     return 2
 
 
-def _validate_out_paths(json_out: str | None, md_out: str | None) -> None:
-    if json_out and md_out and Path(json_out).resolve() == Path(md_out).resolve():
-        raise ValueError(f"--json-out and --md-out must not point to the same file: {json_out}")
+def _validate_out_paths(
+    json_out: str | None,
+    md_out: str | None = None,
+    html_out: str | None = None,
+) -> None:
+    pairs = [
+        ("--json-out", json_out),
+        ("--md-out", md_out),
+        ("--html-out", html_out),
+    ]
+    resolved: list[tuple[str, Path, str]] = []
+    for flag, raw in pairs:
+        if raw:
+            p = Path(raw).resolve()
+            for prev_flag, prev_p, _prev_raw in resolved:
+                if p == prev_p:
+                    raise ValueError(f"{prev_flag} and {flag} must not point to the same file: {raw}")
+            resolved.append((flag, p, raw))
 
 
 def _emit(
@@ -83,18 +102,25 @@ def _emit(
     *,
     render_markdown: bool = False,
     md_out: str | None = None,
+    html_out: str | None = None,
+    markdown_renderer: object | None = None,
 ) -> None:
-    _validate_out_paths(json_out, md_out)
+    _validate_out_paths(json_out, md_out, html_out)
     text = json.dumps(payload, indent=2, allow_nan=False)
-    # Persist JSON receipt FIRST so Markdown rendering errors can never suppress machine output
+    # Persist JSON receipt FIRST so Markdown/HTML rendering errors can never suppress machine output
     if json_out:
         Path(json_out).write_text(text + "\n", encoding="utf-8")
 
     markdown: str | None = None
     if render_markdown or md_out:
-        markdown = render_markdown_scorecard(payload)
+        renderer = markdown_renderer if callable(markdown_renderer) else render_markdown_scorecard
+        markdown = renderer(payload)
         if md_out:
             Path(md_out).write_text(markdown, encoding="utf-8")
+
+    if html_out:
+        html_doc = render_html_report(payload)
+        Path(html_out).write_text(html_doc, encoding="utf-8")
 
     if markdown is not None:
         sys.stdout.write(markdown)
@@ -110,14 +136,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # weights (safetensors, GGUF, or single-file remote hf:// / http(s)://)
-    pw = sub.add_parser("weights", help="Gate 1: Scan local safetensors, GGUF v2/v3, or single-file hf:// URIs via HTTP 206 Range.")
-    pw.add_argument("target", help="Checkpoint dir, .safetensors file, .gguf file, or single-file hf://org/repo[/file][@rev] URI.")
+    # weights (safetensors, GGUF, or single-file / multi-shard remote hf:// / http(s)://)
+    pw = sub.add_parser("weights", help="Gate 1: Scan local safetensors, GGUF v2/v3, or remote single/multi-shard hf:// URIs via HTTP 206 Range.")
+    pw.add_argument("target", help="Checkpoint dir, .safetensors file, .gguf file, or hf://org/repo[@rev][/file] URI.")
     pw.add_argument("--tensor-hashes", action="store_true", help="Compute SHA-256 for every local safetensors tensor.")
     pw.add_argument("--fail-on-zero-scales", action="store_true", help="Fail instead of warn on exact-zero scales.")
     pw.add_argument("--token", default=None, help="Optional HF Bearer token (defaults to HF_TOKEN env var).")
+    pw.add_argument("--workers", type=_positive_int, default=4, help="Bounded worker threads for remote HTTP 206 Range scans (default 4).")
     pw.add_argument("--json-out")
+    pw.add_argument("--html-out", help="Optional path to write a self-contained interactive HTML report.")
     pw.add_argument("--strict", action="store_true", help="Exit 2 on WARN or PASS_PARTIAL in addition to FAIL/ERROR.")
+
+    # sweep
+    ps = sub.add_parser("sweep", help="Multi-target Hub or local checkpoint integrity sweep with optional HTML/Markdown dashboards.")
+    ps.add_argument("targets", nargs="*", help="One or more checkpoint paths or hf://org/repo[@rev][/file] URIs.")
+    ps.add_argument("--targets-file", help="Optional newline-delimited file of target paths/URIs (# comments ignored).")
+    ps.add_argument("--workers", type=_positive_int, default=4, help="Bounded worker threads for parallel scanning (default 4).")
+    ps.add_argument("--fail-on-zero-scales", action="store_true", help="Fail instead of warn on exact-zero scales.")
+    ps.add_argument("--token", default=None, help="Optional HF Bearer token (defaults to HF_TOKEN env var).")
+    ps.add_argument("--json-out")
+    ps.add_argument("--md-out")
+    ps.add_argument("--html-out", help="Optional path to write a self-contained interactive HTML dashboard.")
+    ps.add_argument("--strict", action="store_true", help="Exit 2 on WARN or PASS_PARTIAL in addition to FAIL/ERROR.")
 
     # kl
     pkl = sub.add_parser("kl", help="Gate 2: Token-level forward KL divergence on greedy reference continuations.")
@@ -178,6 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--compare")
     pf.add_argument("--mlx-probe", action="store_true")
     pf.add_argument("--json-out")
+    pf.add_argument("--html-out", help="Optional path to write a self-contained interactive HTML report.")
     pf.add_argument("--strict", action="store_true")
 
     # memory
@@ -191,11 +232,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # gate
     pg = sub.add_parser("gate", help="Unified pre-release gate separating Artifact Integrity, Deployment Checks, and Runtime Advisories.")
-    pg.add_argument("model", help="Checkpoint dir, .gguf, or single-file hf://org/repo[/file][@rev] URI.")
+    pg.add_argument("model", help="Checkpoint dir, .gguf, or hf://org/repo[@rev][/file] URI.")
     pg.add_argument("--ref", help="Optional reference model dir (e.g. BF16 parent) for KL + ref-relative deltas + batch control.")
     pg.add_argument("--mode", choices=("fast", "release"), default="fast")
     pg.add_argument("--offline", action="store_true", help="Disable live MLX inference and refuse remote network I/O.")
     pg.add_argument("--token", default=None, help="Optional HF Bearer token for remote weight scans.")
+    pg.add_argument("--workers", type=_positive_int, default=4, help="Bounded worker threads for remote HTTP 206 Range scans (default 4).")
     pg.add_argument("--order-trace")
     pg.add_argument("--ref-order-trace")
     pg.add_argument("--chat-trace")
@@ -213,6 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--prefix", default="")
     pg.add_argument("--json-out")
     pg.add_argument("--md-out")
+    pg.add_argument("--html-out", help="Optional path to write a self-contained interactive HTML report.")
     pg.add_argument("--strict", action="store_true", help="Exit 2 on WARN or PASS_PARTIAL in addition to FAIL/ERROR.")
 
     return p
@@ -235,14 +278,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "weights":
             if args.tensor_hashes and str(args.target).startswith(("hf://", "http://", "https://")):
                 parser.error("--tensor-hashes is not supported on partial-download remote targets")
-            res = audit_weights(
-                args.target,
-                per_tensor_hashes=args.tensor_hashes,
+            _validate_out_paths(args.json_out, None, args.html_out)
+            try:
+                res = audit_weights(
+                    args.target,
+                    per_tensor_hashes=args.tensor_hashes,
+                    fail_on_zero_scales=args.fail_on_zero_scales,
+                    token=args.token,
+                    workers=args.workers,
+                )
+            except (OSError, RuntimeError, http.client.HTTPException, urllib.error.URLError) as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                res = {
+                    "gate": "weights",
+                    "format": "error",
+                    "status": "ERROR",
+                    "target": str(args.target),
+                    "error": err_msg,
+                    "reasons": [err_msg],
+                    "summary": {},
+                }
+            _emit(res, args.json_out, html_out=args.html_out)
+            return _exit_code(res["status"], args.strict)
+
+        if args.cmd == "sweep":
+            _validate_out_paths(args.json_out, args.md_out, args.html_out)
+            sweep_targets = list(args.targets or [])
+            if args.targets_file:
+                sweep_targets.extend(load_targets_file(args.targets_file))
+            if not sweep_targets:
+                parser.error("sweep requires at least one positional target or --targets-file")
+            res = run_sweep(
+                sweep_targets,
+                workers=args.workers,
                 fail_on_zero_scales=args.fail_on_zero_scales,
                 token=args.token,
             )
-            _emit(res, args.json_out)
-            return _exit_code(res["status"], args.strict)
+            _emit(
+                res,
+                args.json_out,
+                render_markdown=bool(args.md_out),
+                md_out=args.md_out,
+                html_out=args.html_out,
+                markdown_renderer=render_sweep_markdown,
+            )
+            return _exit_code(res["overall_status"], args.strict)
 
         if args.cmd == "kl":
             probes = load_prompts_tsv(args.prompts_tsv) if args.prompts_tsv else list(DEFAULT_CHAT_PROBES)
@@ -342,8 +422,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _exit_code(res["status"], args.strict)
 
         if args.cmd == "fingerprint":
+            _validate_out_paths(args.json_out, None, args.html_out)
             res = audit_fingerprint(args.target, compare_to=args.compare, run_mlx_probe=args.mlx_probe)
-            _emit(res, args.json_out)
+            _emit(res, args.json_out, html_out=args.html_out)
             return _exit_code(res["status"], args.strict)
 
         if args.cmd == "memory":
@@ -360,7 +441,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.error("--ref requires live MLX (omit --offline); for offline order comparison use --ref-order-trace")
             if args.budget_mib is not None and not args.memory_log:
                 parser.error("--budget-mib requires --memory-log")
-            _validate_out_paths(args.json_out, args.md_out)
+            _validate_out_paths(args.json_out, args.md_out, args.html_out)
             res = run_release_gate(
                 args.model,
                 ref_model_dir=args.ref,
@@ -382,8 +463,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 assistant_prefix=args.prefix,
                 chat_limit=args.chat_limit,
                 mcq_limit=args.mcq_limit,
+                workers=args.workers,
             )
-            _emit(res, args.json_out, render_markdown=True, md_out=args.md_out)
+            _emit(res, args.json_out, render_markdown=True, md_out=args.md_out, html_out=args.html_out)
             return _exit_code(res["overall_status"], args.strict)
 
         parser.error(f"Unknown command: {args.cmd}")

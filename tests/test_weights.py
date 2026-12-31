@@ -251,3 +251,345 @@ def test_safetensors_fp8_chunk_boundary_empty_and_multishard_duplicate_keys(tmp_
     assert set(res["nonfinite_detail"]) == {"dup.weight", "shard-00002.safetensors:dup.weight"}
     assert set(res["tensor_sha256"]) == {"dup.weight", "empty.weight", "shard-00002.safetensors:dup.weight"}
 
+
+def test_expanded_2026_scale_suffixes_and_no_false_positives(tmp_path: Path) -> None:
+    from quantcheck.weights import _is_scale_tensor_name
+
+    expected_scales = [
+        "model.layers.0.mlp.scales",
+        "model.layers.0.self_attn.q_proj.weight_scale",
+        "model.layers.0.self_attn.q_proj.weight_scale_inv",
+        "model.layers.0.mlp.down_proj.weight_scale_2",
+        "model.layers.0.mlp.down_proj.weight_global_scale",
+        "model.layers.0.mlp.down_proj.input_global_scale",
+        "model.layers.0.self_attn.q_proj.input_scale",
+        "model.layers.0.router.scale",
+        "blocks.0.self_attn.q.scale_weight",
+        "blocks.0.self_attn.q.scale_input",
+        "model.layers.0.self_attn.k_scale",
+        "model.layers.0.self_attn.v_scale",
+        "model.layers.0.router.per_expert_scale",
+        "model.layers.0.mlp.experts.down_proj_scales",
+        "model.layers.0.mlp.experts.gate_up_proj_scales",
+    ]
+    for name in expected_scales:
+        assert _is_scale_tensor_name(name), f"Expected scale name: {name}"
+
+    non_scales = [
+        "model.rotary_emb.inv_freq",
+        "model.layers.0.input_layernorm.weight",
+        "model.vision_tower.std_scale",
+        "blocks.0.scaled_fp8",
+        "model.layers.0.mlp.experts.down_proj_blocks",
+        "model.layers.0.mlp.experts.down_proj_bias",
+    ]
+    for name in non_scales:
+        assert not _is_scale_tensor_name(name), f"False positive scale name: {name}"
+
+
+def test_config_gated_mxfp4_u8_e8m0_scales_and_zero_false_positives(tmp_path: Path) -> None:
+    # 1. Without MXFP4 config, U8 tensors with 0xFF and 0x00 MUST NOT be scanned as E8M0
+    no_cfg = tmp_path / "no_mxfp4_cfg"
+    no_cfg.mkdir()
+    _write_safetensors(
+        no_cfg / "model.safetensors",
+        {
+            "model.layers.0.mlp.experts.down_proj_scales": ("U8", [4], bytes([0xFF, 0x00, 0x7F, 0x80])),
+            "model.layers.0.mlp.experts.down_proj_blocks": ("U8", [4], bytes([0xFF, 0x00, 0xFF, 0x00])),
+        },
+    )
+    res_no = audit_weights(no_cfg)
+    assert res_no["status"] == "PASS"
+    assert res_no["summary"]["nonfinite_total"] == 0
+    assert res_no["summary"]["subnormal_scales"] == 0
+    assert res_no["summary"]["inferred_scale_formats"] == {}
+
+    # 2. With explicit MXFP4 config (quant_method="mxfp4"), U8 scale tensors decode as F8_E8M0;
+    #    non-scale U8 blocks remain untouched.
+    clean_mx = tmp_path / "clean_mxfp4"
+    clean_mx.mkdir()
+    (clean_mx / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "mxfp4"}}), encoding="utf-8")
+    _write_safetensors(
+        clean_mx / "model.safetensors",
+        {
+            "model.layers.0.mlp.experts.down_proj_scales": ("U8", [4], bytes([0x75, 0x7F, 0x80, 0xFE])),
+            "model.layers.0.mlp.experts.down_proj_blocks": ("U8", [4], bytes([0xFF, 0x00, 0xFF, 0x00])),
+        },
+    )
+    res_clean = audit_weights(clean_mx)
+    assert res_clean["status"] == "PASS"
+    assert res_clean["summary"]["nonfinite_total"] == 0
+    assert res_clean["summary"]["scale_elements"] == 4
+    assert res_clean["summary"]["inferred_scale_formats"] == {"U8": "F8_E8M0"}
+    assert "mxfp4_e8m0" in res_clean["summary"]["quant_config_detected"]
+
+    # 3. Planted 0xFF (NaN) and 0x00 (subnormal) in U8 scale under MLX mode="mxfp4" and scale_format="e8m0"
+    for idx, cfg_obj in enumerate(
+        (
+            {"quantization": {"mode": "mxfp4", "bits": 4, "group_size": 32}},
+            {"quantization_config": {"scale_format": "e8m0"}},
+        )
+    ):
+        bad_mx = tmp_path / f"bad_mxfp4_{idx}"
+        bad_mx.mkdir()
+        (bad_mx / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+        _write_safetensors(
+            bad_mx / "model.safetensors",
+            {
+                "model.layers.0.mlp.experts.gate_up_proj_scales": ("U8", [4], bytes([0x7F, 0xFF, 0x00, 0x80])),
+            },
+        )
+        res_bad = audit_weights(bad_mx)
+        assert res_bad["status"] == "FAIL"
+        assert res_bad["summary"]["nan_total"] == 1
+        assert res_bad["summary"]["subnormal_scales"] == 1
+        assert res_bad["summary"]["inferred_scale_formats"] == {"U8": "F8_E8M0"}
+
+
+def test_config_gated_nvfp4_ue4m3_unsigned_scale_validation(tmp_path: Path) -> None:
+    from quantcheck.weights import _scan_float_bytes
+
+    all_bytes = np.arange(256, dtype=np.uint8)
+    st_ue4m3 = _scan_float_bytes(all_bytes, "F8_E4M3", is_scale=True, nvfp4_unsigned_scale=True)
+    assert st_ue4m3 == {
+        "nan": 2,
+        "pos_inf": 0,
+        "neg_inf": 0,
+        "nonfinite": 2,
+        "invalid_sign": 127,
+        "zero": 1,
+        "subnormal": 7,
+    }
+
+    # Without NVFP4 config, signed F8_E4M3 scales with sign bit set (0xB8, 0xFE) are valid FP8
+    fp8_dir = tmp_path / "plain_fp8"
+    fp8_dir.mkdir()
+    (fp8_dir / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3"}}),
+        encoding="utf-8",
+    )
+    _write_safetensors(
+        fp8_dir / "model.safetensors",
+        {"layer.weight_scale": ("F8_E4M3", [3], bytes([0x38, 0xB8, 0xFE]))},
+    )
+    res_fp8 = audit_weights(fp8_dir)
+    assert res_fp8["status"] == "PASS"
+    assert res_fp8["summary"]["invalid_scales"] == 0
+    assert res_fp8["summary"]["inferred_scale_formats"] == {}
+
+    # With NVFP4 config (ModelOpt / compressed-tensors), clean positive UE4M3 scales PASS,
+    # while negative sign-bit bytes (0x80..0xFE) FAIL in invalid_scale_detail!
+    nv_cfg = {
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "config_groups": {
+                "group_0": {"weights": {"type": "float", "num_bits": 8}},
+                "group_1": {"weights": {"type": "float", "num_bits": 4, "group_size": 16}},
+            },
+        }
+    }
+    clean_nv = tmp_path / "clean_nvfp4"
+    clean_nv.mkdir()
+    (clean_nv / "config.json").write_text(json.dumps(nv_cfg), encoding="utf-8")
+    _write_safetensors(
+        clean_nv / "model.safetensors",
+        {
+            "layer.weight": ("F8_E4M3", [4], bytes([0x38, 0xB8, 0xFE, 0x80])),  # non-scale weight can be signed!
+            "layer.weight_scale": ("F8_E4M3", [4], bytes([0x08, 0x38, 0x7E, 0x40])),
+            "layer.weight_global_scale": ("F32", [1], struct.pack("<f", 1.5)),
+        },
+    )
+    res_nv_clean = audit_weights(clean_nv)
+    assert res_nv_clean["status"] == "PASS"
+    assert res_nv_clean["summary"]["invalid_scales"] == 0
+    assert res_nv_clean["summary"]["inferred_scale_formats"] == {"F8_E4M3": "UE4M3"}
+
+    bad_nv = tmp_path / "bad_nvfp4"
+    bad_nv.mkdir()
+    (bad_nv / "config.json").write_text(json.dumps(nv_cfg), encoding="utf-8")
+    _write_safetensors(
+        bad_nv / "model.safetensors",
+        {
+            "layer.weight_scale": ("F8_E4M3", [4], bytes([0x38, 0x80, 0xB8, 0xFE])),
+        },
+    )
+    res_nv_bad = audit_weights(bad_nv)
+    assert res_nv_bad["status"] == "FAIL"
+    assert res_nv_bad["summary"]["nonfinite_total"] == 0
+    assert res_nv_bad["summary"]["invalid_scales"] == 3
+    assert res_nv_bad["summary"]["invalid_scale_tensors"] == 1
+    assert res_nv_bad["invalid_scale_detail"]["layer.weight_scale"]["invalid_sign_scales"] == 3
+    assert any("invalid NVFP4 unsigned UE4M3" in r for r in res_nv_bad["reasons"])
+
+
+def test_local_2d_mlx_mxfp4_zero_rows_pass_without_dead_group_false_positive(tmp_path: Path) -> None:
+    # Local 2D MLX MXFP4 checkpoint: U32 weights (including all-zero 0x00000000 and -0.0 0x88888888 FP4 rows)
+    # with U8 E8M0 scales and no .biases must PASS with 0 dead groups.
+    mx_dir = tmp_path / "mlx_mxfp4_2d"
+    mx_dir.mkdir()
+    (mx_dir / "config.json").write_text(
+        json.dumps({"quantization": {"mode": "mxfp4", "bits": 4, "group_size": 32}}),
+        encoding="utf-8",
+    )
+    w = np.array(
+        [
+            [0x00000000] * 4,
+            [0x88888888] * 4,
+            [0x01234567, 0x89ABCDEF, 0x11223344, 0x55667788],
+            [0x00000000] * 4,
+        ],
+        dtype="<u4",
+    )
+    scales = np.array([[0x7F], [0x80], [0x7E], [0x81]], dtype=np.uint8)
+    _write_safetensors(
+        mx_dir / "model.safetensors",
+        {
+            "model.layers.0.mlp.down_proj.weight": ("U32", [4, 4], w.tobytes()),
+            "model.layers.0.mlp.down_proj.scales": ("U8", [4, 1], scales.tobytes()),
+        },
+        metadata={"format": "mlx"},
+    )
+    res = audit_weights(mx_dir)
+    assert res["status"] == "PASS"
+    assert res["summary"]["nonzero_constant_groups"] == 0
+    assert res["summary"]["checked_4bit_groups"] == 0
+    assert res["summary"]["scale_elements"] == 4
+    assert res["summary"]["inferred_scale_formats"] == {"U8": "F8_E8M0"}
+
+    # Mixed-mode MLX config: default affine 4-bit + per-layer mxfp4 override.
+    mixed_dir = tmp_path / "mlx_mixed_mode"
+    mixed_dir.mkdir()
+    (mixed_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization": {
+                    "mode": "affine",
+                    "bits": 4,
+                    "group_size": 64,
+                    "mx_layer": {"mode": "mxfp4", "bits": 4, "group_size": 32},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    aff_w = np.array([[0x01234567, 0x89ABCDEF] * 4, [0x76543210, 0xFEDCBA98] * 4], dtype="<u4")
+    aff_s = _f32_to_bf16_u16(np.array([[0.25], [0.5]], dtype=np.float32))
+    aff_b = _f32_to_bf16_u16(np.array([[-1.0], [-2.0]], dtype=np.float32))
+    _write_safetensors(
+        mixed_dir / "model.safetensors",
+        {
+            "mx_layer.weight": ("U32", [4, 4], w.tobytes()),
+            "mx_layer.scales": ("U8", [4, 1], scales.tobytes()),
+            "aff_layer.weight": ("U32", [2, 8], aff_w.tobytes()),
+            "aff_layer.scales": ("BF16", [2, 1], aff_s.tobytes()),
+            "aff_layer.biases": ("BF16", [2, 1], aff_b.tobytes()),
+        },
+    )
+    res_mixed = audit_weights(mixed_dir)
+    assert res_mixed["status"] == "PASS"
+    assert res_mixed["summary"]["nonzero_constant_groups"] == 0
+    assert res_mixed["summary"]["checked_4bit_groups"] == 2
+
+
+def test_local_multishard_index_validation(tmp_path: Path) -> None:
+    s_bytes = struct.pack("<2H", 0x3F80, 0x3F80)
+
+    # 1. Valid 2-shard indexed directory -> PASS + index_verified=True
+    good_dir = tmp_path / "good_indexed"
+    good_dir.mkdir()
+    _write_safetensors(good_dir / "model-00001-of-00002.safetensors", {"a.scales": ("BF16", [2], s_bytes)})
+    _write_safetensors(good_dir / "model-00002-of-00002.safetensors", {"b.scales": ("BF16", [2], s_bytes)})
+    (good_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "a.scales": "model-00001-of-00002.safetensors",
+                    "b.scales": "model-00002-of-00002.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_good = audit_weights(good_dir)
+    assert res_good["status"] == "PASS"
+    assert res_good["index_verified"] is True
+    assert res_good["summary"]["index_verified"] is True
+    assert res_good["layout_errors"] == []
+
+    # 2. Missing shard 2 -> FAIL + index_verified=False
+    miss_dir = tmp_path / "missing_shard2"
+    miss_dir.mkdir()
+    _write_safetensors(miss_dir / "model-00001-of-00002.safetensors", {"a.scales": ("BF16", [2], s_bytes)})
+    (miss_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "a.scales": "model-00001-of-00002.safetensors",
+                    "b.scales": "model-00002-of-00002.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_miss = audit_weights(miss_dir)
+    assert res_miss["status"] == "FAIL"
+    assert res_miss["summary"]["index_verified"] is False
+    assert any("missing shard" in e and "model-00002-of-00002.safetensors" in e for e in res_miss["layout_errors"])
+
+    # 3. Path traversal / absolute path / backslash rejected without opening outside files
+    outside = tmp_path / "escape.safetensors"
+    _write_safetensors(outside, {"secret.scales": ("BF16", [2], struct.pack("<2H", 0x7FC0, 0x7FC0))})
+    for idx, bad_ref in enumerate(("../escape.safetensors", str(outside), "sub\\win.safetensors")):
+        trav_dir = tmp_path / f"trav_{idx}"
+        trav_dir.mkdir()
+        _write_safetensors(trav_dir / "model-00001-of-00001.safetensors", {"a.scales": ("BF16", [2], s_bytes)})
+        (trav_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"secret.scales": bad_ref, "a.scales": "model-00001-of-00001.safetensors"}}),
+            encoding="utf-8",
+        )
+        res_trav = audit_weights(trav_dir)
+        assert res_trav["status"] == "FAIL"
+        assert res_trav["summary"]["index_verified"] is False
+        assert res_trav["summary"]["nonfinite_total"] == 0  # outside file was never opened
+        assert res_trav["layout_errors"]
+
+    # 4. Duplicate tensor key across shards, missing tensor, extra tensor, and wrong-shard ownership
+    dup_dir = tmp_path / "dup_and_mismatch"
+    dup_dir.mkdir()
+    _write_safetensors(
+        dup_dir / "s1.safetensors",
+        {"dup.scales": ("BF16", [2], s_bytes), "extra.scales": ("BF16", [2], s_bytes), "swapped.scales": ("BF16", [2], s_bytes)},
+    )
+    _write_safetensors(dup_dir / "s2.safetensors", {"dup.scales": ("BF16", [2], s_bytes)})
+    (dup_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "dup.scales": "s1.safetensors",
+                    "missing.scales": "s2.safetensors",
+                    "swapped.scales": "s2.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_dup = audit_weights(dup_dir)
+    assert res_dup["status"] == "FAIL"
+    assert res_dup["summary"]["index_verified"] is False
+    errs_joined = "\n".join(res_dup["layout_errors"])
+    assert "duplicate tensor key across shards" in errs_joined
+    assert "missing tensor(s)" in errs_joined
+    assert "absent from model.safetensors.index.json" in errs_joined
+    assert "different shard than model.safetensors.index.json" in errs_joined
+
+    # 5. Unindexed local directory exposes index_verified == False cleanly
+    unidx_dir = tmp_path / "unindexed"
+    unidx_dir.mkdir()
+    _write_safetensors(unidx_dir / "model.safetensors", {"a.scales": ("BF16", [2], s_bytes)})
+    res_unidx = audit_weights(unidx_dir)
+    assert res_unidx["status"] == "PASS"
+    assert res_unidx["summary"]["index_verified"] is False
+
+
+

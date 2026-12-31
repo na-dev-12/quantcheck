@@ -78,6 +78,7 @@ def run_release_gate(
     chat_limit: int | None = None,
     mcq_limit: int | None = None,
     run_mlx_tiebreak_probe: bool = True,
+    workers: int = 4,
 ) -> dict[str, Any]:
     """Run Artifact Integrity Gates, optional Deployment Memory Check, and Runtime Diagnostics."""
     t0 = time.perf_counter()
@@ -101,7 +102,7 @@ def run_release_gate(
     # Gate 1: Weight Integrity (always runs first; short-circuits everything on FAIL/ERROR/UNSUPPORTED)
     t_g = time.perf_counter()
     try:
-        artifact_gates["weights"] = audit_weights(model_dir, token=token)
+        artifact_gates["weights"] = audit_weights(model_dir, token=token, workers=workers)
     except Exception as exc:
         artifact_gates["weights"] = _error_payload("weights", exc)
     artifact_gates["weights"]["elapsed_sec"] = round(time.perf_counter() - t_g, 3)
@@ -426,8 +427,17 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
     w = report["artifact_gates"].get("weights", {})
     if w.get("shards"):
         s0 = w["shards"][0]
+        fbytes = s0.get("file_bytes")
+        bytes_s = f"{fbytes:,} bytes" if isinstance(fbytes, int) else "size unknown"
+        if s0.get("file_sha256"):
+            digest_s = f"SHA-256 `{_md_code(s0['file_sha256'][:16])}...`"
+        elif s0.get("header_sha256"):
+            digest_s = f"header SHA-256 `{_md_code(s0['header_sha256'][:16])}...`"
+        else:
+            digest_s = "digest unavailable"
+        shard_cnt_s = f" ({len(w['shards'])} shards)" if len(w["shards"]) > 1 else ""
         lines.append(
-            f"- **Primary shard:** `{_md_code(s0['file'])}` ({s0['file_bytes']:,} bytes, SHA-256 `{_md_code(s0['file_sha256'][:16])}...`)"
+            f"- **Primary shard:** `{_md_code(s0['file'])}` ({bytes_s}, {digest_s}){shard_cnt_s}"
         )
 
     lines += [
@@ -449,22 +459,24 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
             meas = g.get("error") or "; ".join(g.get("reasons", []))
         elif name == "weights":
             wfmt = g.get("format")
+            inv_s = f", {s['invalid_scales']:,} invalid scales" if s.get("invalid_scales", 0) else ""
             if wfmt == "safetensors_remote":
                 frac = s.get("downloaded_fraction")
                 frac_s = f", {frac:.2%} shard bytes read" if frac is not None else ""
+                n_sh = s.get("shards", 1)
+                sh_s = f", {n_sh} shards" if n_sh > 1 else ""
                 meas = (
-                    f"{s['nonfinite_total']:,} nonfinite, {s['zero_scales']:,} zero scales "
-                    f"(partial: {s['scanned_tensors']}/{s['tensor_count']} tensors scanned{frac_s})"
+                    f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales "
+                    f"(partial: {s['scanned_tensors']}/{s['tensor_count']} tensors scanned{sh_s}{frac_s})"
                 )
             elif wfmt == "gguf":
-                inv_s = f", {s['invalid_scales']:,} invalid scales" if s.get("invalid_scales", 0) else ""
                 meas = (
                     f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales, "
                     f"{s['checked_quant_blocks']:,} quant blocks ({s['tensor_count']} tensors)"
                 )
             else:
                 meas = (
-                    f"{s['nonfinite_total']:,} nonfinite, {s['zero_scales']:,} zero scales, "
+                    f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales, "
                     f"{s.get('nonzero_constant_groups', 0):,} nonzero dead groups ({s['tensor_count']} tensors)"
                 )
         elif name == "kl":
