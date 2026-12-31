@@ -116,6 +116,8 @@ def _quant_family_label(report: dict[str, Any]) -> str:
         return "NVFP4"
     if isinstance(detected, list) and "mxfp4_e8m0" in detected:
         return "MXFP4"
+    if fmt == "gguf_remote":
+        return "GGUF Remote"
     if fmt == "gguf":
         if "NVFP4" in dtypes:
             return "GGUF NVFP4"
@@ -865,27 +867,136 @@ def _render_savings_bar(bytes_dl: int | None, total_bytes: int | None, reqs: int
   </section>"""
 
 
+def _render_forensics_card(zsf: dict[str, Any]) -> str:
+    """Render the row-structured dead-neuron vs. quantizer-corruption MoE forensics card."""
+    diag = str(zsf.get("diagnosis") or "UNKNOWN")
+    diag_cls = (
+        "st-fail"
+        if "SUSPICIOUS" in diag
+        else ("st-warn" if "MIXED" in diag else "st-partial")
+    )
+    struct_share = float(zsf.get("structured_zero_share") or 0.0) * 100.0
+    partial_share = float(zsf.get("partial_zero_block_share") or 0.0) * 100.0
+    fkpis = [
+        ("Whole Zero Rows", _fmt_int(zsf.get("whole_zero_rows", 0)), f"{_fmt_int(zsf.get('whole_zero_row_scales', 0))} scales"),
+        ("Whole Zero Cols", _fmt_int(zsf.get("whole_zero_cols", 0)), f"{_fmt_int(zsf.get('whole_zero_col_scales', 0))} scales"),
+        ("Partial Zero Blocks", _fmt_int(zsf.get("partial_zero_blocks", 0)), f"{partial_share:.2f}% ({_fmt_int(zsf.get('partial_zero_rows', 0))} partial rows)"),
+        ("Structured Share", f"{struct_share:.2f}%", f"{_fmt_int(zsf.get('tensors_structured_only', 0))} structured-only tensor(s)"),
+    ]
+    moe = zsf.get("moe_summary")
+    if isinstance(moe, dict):
+        fkpis.append(
+            (
+                "MoE Pairs (gate/up)",
+                _fmt_int(moe.get("symmetric_gate_up_pairs", 0)),
+                f"exact row-idx match={_fmt_int(moe.get('symmetric_gate_up_exact_index_pairs', 0))}, asym={_fmt_int(moe.get('asymmetric_gate_up_pairs', 0))}",
+            )
+        )
+        runs = moe.get("cross_layer_shift_runs") or []
+        id_grps = moe.get("identical_cross_layer_groups") or []
+        if runs:
+            r0 = runs[0]
+            run_txt = (
+                f"L{r0['source_layers'][0]}..{r0['source_layers'][1]} == "
+                f"L{r0['target_layers'][0]}..{r0['target_layers'][1]} (+{r0['layer_shift']})"
+            )
+        else:
+            run_txt = f"{len(id_grps)} identical layer group(s)"
+        fkpis.append(("Cross-Layer Fingerprints", _fmt_int(len(id_grps)), run_txt))
+
+    fkpi_html = "".join(
+        f'<div class="kpi"><div class="kpi-label">{_esc(a)}</div><div class="kpi-val">{_esc(b)}</div><div class="kpi-sub">{_esc(c)}</div></div>'
+        for a, b, c in fkpis
+    )
+
+    moe_table_html = ""
+    if isinstance(moe, dict):
+        top_exp = moe.get("top_experts") or []
+        if top_exp:
+            erows = []
+            for ex in top_exp[:15]:
+                frac_pct = float(ex.get("dead_row_fraction") or 0.0) * 100.0
+                sym_lbl = (
+                    "exact idx"
+                    if ex.get("exact_row_index_match")
+                    else ("count match" if ex.get("symmetric_gate_up") else "—")
+                )
+                erows.append(
+                    f'<tr><td class="num">L{int(ex["layer"])}</td><td class="num">E{int(ex["expert"])}</td>'
+                    f'<td class="num">{int(ex["whole_zero_rows"]):,} / {int(ex["total_rows"]):,} ({frac_pct:.2f}%)</td>'
+                    f'<td class="num">{int(ex.get("down_proj_whole_zero_cols", 0)):,}</td>'
+                    f'<td class="num">{int(ex.get("partial_zero_blocks", 0)):,}</td>'
+                    f'<td class="mono">{_esc(sym_lbl)}</td>'
+                    f'<td class="num">{int(ex.get("zero_scales", 0)):,}</td></tr>'
+                )
+            moe_table_html = (
+                '<div class="table-wrap" style="margin-top:12px"><table><thead>'
+                '<tr><th class="num">Layer</th><th class="num">Expert</th>'
+                '<th class="num">Whole Zero Rows</th><th class="num">down_proj Zero Cols</th>'
+                '<th class="num">Partial Blocks</th><th>gate/up Symmetry</th><th class="num">Zero Scales</th></tr>'
+                f'</thead><tbody>{"".join(erows)}</tbody></table></div>'
+            )
+
+    return f"""
+  <section class="card">
+    <h2>Row-Structured Zero-Scale &amp; MoE Forensics <span class="badge {diag_cls}">{_esc(diag)}</span></h2>
+    <div class="kpi-grid" style="margin-bottom:8px">{fkpi_html}</div>
+    {moe_table_html}
+  </section>"""
+
+
+def _render_contract_card(issues: list[dict[str, Any]]) -> str:
+    rows = []
+    for item in issues[:100]:
+        sev = str(item.get("severity") or "WARN")
+        rows.append(
+            f'<tr><td>{_badge(sev)}</td><td class="mono">{_esc(item.get("kind", ""))}</td>'
+            f'<td class="mono">{_esc(item.get("module", ""))}</td>'
+            f'<td class="mono">{_esc(item.get("message", ""))}</td></tr>'
+        )
+    return (
+        f'<section class="card"><h2>config.json &harr; Safetensors Quantization Contract Issues ({len(issues):,})</h2>'
+        '<div class="table-wrap"><table><thead>'
+        '<tr><th>Severity</th><th>Rule</th><th>Module</th><th>Detail</th></tr>'
+        f'</thead><tbody>{"".join(rows)}</tbody></table></div></section>'
+    )
+
+
 def _render_weights_sections(w: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     s = w.get("summary") or {}
     fmt = str(w.get("format") or "safetensors")
-    is_remote = fmt == "safetensors_remote"
+    is_remote = fmt in ("safetensors_remote", "gguf_remote")
     parts: list[str] = []
 
     # KPI cards
+    if fmt == "gguf_remote":
+        shard_sub = f"arch={s.get('architecture') or '—'} vocab={_fmt_int(s.get('vocab_size'))}"
+    elif is_remote:
+        shard_sub = f"index_verified={w.get('index_verified')}"
+    else:
+        shard_sub = _fmt_bytes(s.get("file_bytes"))
+
     kpis: list[tuple[str, str, str]] = [
         ("Format", _quant_family_label(w), fmt),
-        ("Shards", _fmt_int(s.get("shards", len(w.get("shards") or []))), f"index_verified={w.get('index_verified')}" if is_remote else _fmt_bytes(s.get("file_bytes"))),
+        ("Shards", _fmt_int(s.get("shards", len(w.get("shards") or []))), shard_sub),
         ("Tensors", f"{s.get('scanned_tensors', s.get('tensor_count', 0)):,} / {s.get('tensor_count', 0):,}" if is_remote else _fmt_int(s.get("tensor_count")), f"scales={_fmt_int(s.get('scale_elements'))} elems"),
         ("Nonfinite", _fmt_int(s.get("nonfinite_total", 0)), f"nan={s.get('nan_total', 0):,} +inf={s.get('pos_inf_total', 0):,} -inf={s.get('neg_inf_total', 0):,}"),
         ("Invalid Scales", _fmt_int(s.get("invalid_scales", 0)), f"{s.get('invalid_scale_tensors', 0):,} tensor(s)"),
         ("Zero Scales", _fmt_int(s.get("zero_scales", 0)), f"{s.get('zero_scale_tensors', 0):,} tensor(s)"),
         ("Subnormal Scales", _fmt_int(s.get("subnormal_scales", 0)), f"{s.get('subnormal_scale_tensors', 0):,} tensor(s)"),
     ]
-    if fmt == "gguf":
+    if fmt == "gguf_remote":
+        cb = int(s.get("checked_quant_blocks") or 0)
+        tb = int(s.get("total_quant_blocks") or 0)
+        cov_pct = float(s.get("block_coverage_fraction") or 0.0) * 100.0
+        kpis.append(("Quant Blocks", f"{cb:,} / {tb:,}", f"{cov_pct:.2f}% strided+full block coverage"))
+    elif fmt == "gguf":
         if s.get("checked_quant_blocks") is not None:
             kpis.append(("Quant Blocks", _fmt_int(s.get("checked_quant_blocks")), f"scales={_fmt_int(s.get('scale_elements'))}"))
     elif s.get("checked_4bit_groups"):
         kpis.append(("4-bit Groups", _fmt_int(s.get("checked_4bit_groups")), f"dead={s.get('nonzero_constant_groups', 0):,} zero={s.get('all_zero_groups', 0):,}"))
+    if s.get("config_contract_issues"):
+        kpis.append(("Contract Issues", _fmt_int(s.get("config_contract_issues")), "config.json vs safetensors"))
 
     kpi_html = "".join(
         f'<div class="kpi"><div class="kpi-label">{_esc(lbl)}</div><div class="kpi-val">{_esc(val)}</div><div class="kpi-sub">{_esc(sub)}</div></div>'
@@ -895,6 +1006,14 @@ def _render_weights_sections(w: dict[str, Any]) -> tuple[str, list[dict[str, Any
 
     if is_remote:
         parts.append(_render_savings_bar(s.get("bytes_downloaded"), s.get("total_file_bytes"), s.get("http_range_requests")))
+
+    zsf = w.get("zero_scale_forensics")
+    if isinstance(zsf, dict) and (zsf.get("structured_zero_scales", 0) > 0 or zsf.get("partial_zero_blocks", 0) > 0):
+        parts.append(_render_forensics_card(zsf))
+
+    cc_issues = w.get("config_contract_issues") or []
+    if cc_issues:
+        parts.append(_render_contract_card(cc_issues))
 
     # Detected quant config & dtype pills
     dtypes = s.get("dtype_counts") or {}
@@ -1248,7 +1367,7 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
         tensors = int(rs.get("tensor_count") or 0)
         fmt = str(rep.get("format") or item.get("format") or "")
 
-        if fmt == "safetensors_remote":
+        if fmt in ("safetensors_remote", "gguf_remote"):
             fb = rs.get("total_file_bytes")
             bd = rs.get("bytes_downloaded")
             frac = rs.get("downloaded_fraction")
@@ -1270,12 +1389,22 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
             sub = int(rs.get("subnormal_scales") or 0)
             nz = int(rs.get("nonzero_constant_groups") or 0)
             unk = int(rs.get("unknown_tensor_count") or 0)
+            cci = int(rs.get("config_contract_issues") or 0)
+            zsf = rep.get("zero_scale_forensics")
             if nf:
                 findings_parts.append(f"{nf:,} nonfinite")
             if inv:
                 findings_parts.append(f"{inv:,} invalid UE4M3")
+            if cci:
+                findings_parts.append(f"{cci:,} contract issue(s)")
             if zs:
-                findings_parts.append(f"{zs:,} zero scales")
+                if isinstance(zsf, dict) and zsf.get("diagnosis"):
+                    findings_parts.append(
+                        f"{zs:,} zero scales ({zsf['whole_zero_rows']:,} whole rows, "
+                        f"{zsf['partial_zero_blocks']:,} partial)"
+                    )
+                else:
+                    findings_parts.append(f"{zs:,} zero scales")
             if sub:
                 findings_parts.append(f"{sub:,} subnormal scales")
             if nz:
@@ -1288,7 +1417,12 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
                 findings_parts.append(f"{len(rep['layout_errors'])} layout error(s)")
             if not findings_parts:
                 if status in ("PASS", "PASS_PARTIAL"):
-                    findings_parts.append("clean")
+                    if fmt == "gguf_remote":
+                        cb = int(rs.get("checked_quant_blocks") or 0)
+                        tb = int(rs.get("total_quant_blocks") or 0)
+                        findings_parts.append(f"clean ({cb:,}/{tb:,} quant blocks)")
+                    else:
+                        findings_parts.append("clean")
                 else:
                     fallback = rep.get("reasons") or [status.lower()]
                     findings_parts.append("; ".join(str(r) for r in fallback))
@@ -1308,8 +1442,15 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
         if rep.get("format") == "safetensors_remote":
             meta_bits.append(f"index_verified={rep.get('index_verified')}")
             meta_bits.append(f"etag_verified={rep.get('object_identity_verified')}")
+        elif rep.get("format") == "gguf_remote":
+            meta_bits.append(f"arch={rs.get('architecture') or 'unknown'}")
+            meta_bits.append(f"blocks={rs.get('checked_quant_blocks', 0):,}/{rs.get('total_quant_blocks', 0):,}")
+            meta_bits.append(f"etag_verified={rep.get('object_identity_verified')}")
         if inf_txt:
             meta_bits.append(f"inferred_scales=[{inf_txt}]")
+        if isinstance(rep.get("zero_scale_forensics"), dict):
+            zsf_m = rep["zero_scale_forensics"]
+            meta_bits.append(f"forensics={zsf_m.get('diagnosis')}")
 
         sweep_rows_js.append(
             {

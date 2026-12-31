@@ -413,11 +413,14 @@ runs:
         if cmd == "weights" and summary:
             nf = summary.get("nonfinite_total", 0)
             inv = summary.get("invalid_scales", 0)
+            cci = summary.get("config_contract_issues", 0)
             zs = summary.get("zero_scales", 0)
             sub = summary.get("subnormal_scales", 0)
             details.append(f"nonfinite={nf:,}")
             if inv:
                 details.append(f"invalid_scales={inv:,}")
+            if cci:
+                details.append(f"contract_issues={cci:,}")
             details.append(f"zero_scales={zs:,}")
             if sub:
                 details.append(f"subnormal_scales={sub:,}")

@@ -460,14 +460,23 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
         elif name == "weights":
             wfmt = g.get("format")
             inv_s = f", {s['invalid_scales']:,} invalid scales" if s.get("invalid_scales", 0) else ""
+            cc_s = f", {s['config_contract_issues']:,} contract issue(s)" if s.get("config_contract_issues", 0) else ""
             if wfmt == "safetensors_remote":
                 frac = s.get("downloaded_fraction")
                 frac_s = f", {frac:.2%} shard bytes read" if frac is not None else ""
                 n_sh = s.get("shards", 1)
                 sh_s = f", {n_sh} shards" if n_sh > 1 else ""
                 meas = (
-                    f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales "
+                    f"{s['nonfinite_total']:,} nonfinite{inv_s}{cc_s}, {s['zero_scales']:,} zero scales "
                     f"(partial: {s['scanned_tensors']}/{s['tensor_count']} tensors scanned{sh_s}{frac_s})"
+                )
+            elif wfmt == "gguf_remote":
+                frac = s.get("downloaded_fraction")
+                frac_s = f", {frac:.2%} file bytes read" if frac is not None else ""
+                meas = (
+                    f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales, "
+                    f"{s['checked_quant_blocks']:,}/{s.get('total_quant_blocks', s['checked_quant_blocks']):,} quant blocks "
+                    f"({s['tensor_count']} tensors{frac_s})"
                 )
             elif wfmt == "gguf":
                 meas = (
@@ -476,7 +485,7 @@ def render_markdown_scorecard(report: dict[str, Any]) -> str:
                 )
             else:
                 meas = (
-                    f"{s['nonfinite_total']:,} nonfinite{inv_s}, {s['zero_scales']:,} zero scales, "
+                    f"{s['nonfinite_total']:,} nonfinite{inv_s}{cc_s}, {s['zero_scales']:,} zero scales, "
                     f"{s.get('nonzero_constant_groups', 0):,} nonzero dead groups ({s['tensor_count']} tensors)"
                 )
         elif name == "kl":

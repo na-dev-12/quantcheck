@@ -140,6 +140,7 @@ def run_sweep(
     total_invalid_scales = 0
     total_zero_scales = 0
     total_subnormal_scales = 0
+    total_contract_issues = 0
     remote_targets = 0
     remote_total_file_bytes = 0
     remote_bytes_downloaded = 0
@@ -162,12 +163,13 @@ def run_sweep(
         total_invalid_scales += int(s.get("invalid_scales") or 0)
         total_zero_scales += int(s.get("zero_scales") or 0)
         total_subnormal_scales += int(s.get("subnormal_scales") or 0)
+        total_contract_issues += int(s.get("config_contract_issues") or 0)
 
         fb = s.get("total_file_bytes") if "total_file_bytes" in s else s.get("file_bytes")
         bd = s.get("bytes_downloaded")
         if isinstance(fb, int):
             total_file_bytes += fb
-        if rep.get("format") == "safetensors_remote":
+        if rep.get("format") in ("safetensors_remote", "gguf_remote"):
             remote_targets += 1
             if isinstance(bd, int):
                 total_bytes_downloaded += bd
@@ -235,6 +237,7 @@ def run_sweep(
             "total_invalid_scales": total_invalid_scales,
             "total_zero_scales": total_zero_scales,
             "total_subnormal_scales": total_subnormal_scales,
+            "total_contract_issues": total_contract_issues,
         },
         "results": results,
     }
@@ -273,7 +276,7 @@ def render_sweep_markdown(report: dict[str, Any]) -> str:
         fmt = rep.get("format") or item.get("format") or "—"
         shards = rs.get("shards", 0)
         tensors = rs.get("tensor_count", 0)
-        if fmt == "safetensors_remote":
+        if fmt in ("safetensors_remote", "gguf_remote"):
             fb = rs.get("total_file_bytes")
             bd = rs.get("bytes_downloaded")
             frac = rs.get("downloaded_fraction")
@@ -292,12 +295,22 @@ def render_sweep_markdown(report: dict[str, Any]) -> str:
             sub = int(rs.get("subnormal_scales") or 0)
             nz = int(rs.get("nonzero_constant_groups") or 0)
             unk = int(rs.get("unknown_tensor_count") or 0)
+            cci = int(rs.get("config_contract_issues") or 0)
+            zsf = rep.get("zero_scale_forensics")
             if nf:
                 findings.append(f"{nf:,} nonfinite")
             if inv:
                 findings.append(f"{inv:,} invalid UE4M3")
+            if cci:
+                findings.append(f"{cci:,} contract issue(s)")
             if zs:
-                findings.append(f"{zs:,} zero scales")
+                if isinstance(zsf, dict) and zsf.get("diagnosis"):
+                    findings.append(
+                        f"{zs:,} zero scales ({zsf['whole_zero_rows']:,} whole rows, "
+                        f"{zsf['partial_zero_blocks']:,} partial)"
+                    )
+                else:
+                    findings.append(f"{zs:,} zero scales")
             if sub:
                 findings.append(f"{sub:,} subnormal scales")
             if nz:
@@ -310,7 +323,12 @@ def render_sweep_markdown(report: dict[str, Any]) -> str:
                 findings.append(f"{len(rep['layout_errors'])} layout err")
             if not findings:
                 if status in ("PASS", "PASS_PARTIAL"):
-                    findings.append("clean")
+                    if fmt == "gguf_remote":
+                        cb = int(rs.get("checked_quant_blocks") or 0)
+                        tb = int(rs.get("total_quant_blocks") or 0)
+                        findings.append(f"clean ({cb:,}/{tb:,} quant blocks)")
+                    else:
+                        findings.append("clean")
                 else:
                     fallback = rep.get("reasons") or [status.lower()]
                     findings.append("; ".join(str(r) for r in fallback))

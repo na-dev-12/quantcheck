@@ -11,6 +11,9 @@ from typing import Any
 
 import numpy as np
 
+from .contract import verify_config_contract
+from .forensics import analyze_zero_scale_structure, build_zero_scale_forensics
+
 DTYPE_WIDTH: dict[str, int] = {
     "BOOL": 1,
     "U8": 1,
@@ -169,8 +172,24 @@ def _detect_quant_config(config: dict[str, Any] | None) -> dict[str, Any]:
                 if "nvfp4" in l_algo:
                     nvfp4_ue4m3 = True
 
+        # AMD Quark format: global_quant_config.{weight,input_tensors}.{dtype,scale_format}
+        gqc = sec.get("global_quant_config")
+        if isinstance(gqc, dict):
+            for sub_key in ("weight", "input_tensors"):
+                sub_spec = gqc.get(sub_key)
+                if not isinstance(sub_spec, dict):
+                    continue
+                sub_dt = str(sub_spec.get("dtype") or "").lower()
+                sub_sf = str(sub_spec.get("scale_format") or "").lower()
+                if sub_sf == "e8m0" and (sub_dt in ("fp4", "mxfp4", "fp4_e2m1") or sub_spec.get("group_size") == 32):
+                    mxfp4_e8m0 = True
+                    if quant_method is None:
+                        quant_method = "quark:mxfp4"
+                elif sub_dt == "nvfp4":
+                    nvfp4_ue4m3 = True
+
         for k, v in sec.items():
-            if k in ("config_groups", "quantized_layers") or not isinstance(v, dict):
+            if k in ("config_groups", "quantized_layers", "global_quant_config") or not isinstance(v, dict):
                 continue
             v_mode = str(v.get("mode") or "").lower()
             if v_mode == "mxfp4":
@@ -483,9 +502,9 @@ def audit_weights(
     if target_str.startswith(("hf://", "http://", "https://")):
         if per_tensor_hashes:
             raise ValueError("per_tensor_hashes is not supported for partial-download remote HTTP Range scans")
-        from .remote import audit_remote_safetensors
+        from .remote import audit_remote_weights
 
-        return audit_remote_safetensors(
+        return audit_remote_weights(
             target_str,
             token=token,
             fail_on_zero_scales=fail_on_zero_scales,
@@ -523,6 +542,7 @@ def audit_weights(
     tensor_hashes: dict[str, str] = {}
     shard_summaries: list[dict[str, Any]] = []
     all_tensor_names: set[str] = set()
+    all_tensor_specs: dict[str, dict[str, Any]] = {}
     seen_tensor_keys: set[str] = set()
     tensor_owners: dict[str, list[str]] = {}
 
@@ -582,6 +602,8 @@ def audit_weights(
 
         for name, spec in header.items():
             all_tensor_names.add(name)
+            if name not in all_tensor_specs:
+                all_tensor_specs[name] = {"dtype": spec["dtype"], "shape": spec["shape"]}
             tensor_owners.setdefault(name, []).append(shard.name)
             total_tensors += 1
             if name not in seen_tensor_keys:
@@ -643,10 +665,18 @@ def audit_weights(
                 if is_scale:
                     total_scale_elements += n_elem
                     if stats["zero"] > 0:
-                        zero_scale_tensors[t_key] = {
+                        z_entry: dict[str, Any] = {
                             "zero": stats["zero"],
                             "size": n_elem,
                         }
+                        z_struct = analyze_zero_scale_structure(
+                            buf,
+                            scan_dtype,
+                            spec["shape"],
+                            nvfp4_unsigned_scale=use_nvfp4_ue4m3,
+                        )
+                        z_entry.update(z_struct)
+                        zero_scale_tensors[t_key] = z_entry
                         total_zero_scales += stats["zero"]
                     if stats["subnormal"] > 0:
                         subnormal_scale_tensors[t_key] = {
@@ -801,6 +831,8 @@ def audit_weights(
     tie_declared = _extract_tie_word_embeddings(config)
     has_lm_head = any(n.startswith("lm_head.") for n in all_tensor_names)
     tied_head_warning = bool(tie_declared is True and has_lm_head)
+    zero_scale_forensics = build_zero_scale_forensics(zero_scale_tensors)
+    config_contract_issues = verify_config_contract(config, all_tensor_specs, quant_info) if not layout_errors else []
 
     reasons: list[str] = []
     status = "PASS"
@@ -819,13 +851,39 @@ def audit_weights(
             f"{total_invalid_scales:,} invalid NVFP4 unsigned UE4M3 scale(s) with sign bit set across "
             f"{len(invalid_scale_tensors)} tensor(s)"
         )
+    if config_contract_issues:
+        fail_issues = [i for i in config_contract_issues if i.get("severity") == "FAIL"]
+        warn_issues = [i for i in config_contract_issues if i.get("severity") != "FAIL"]
+        if fail_issues:
+            status = "FAIL"
+            reasons.append(
+                f"{len(fail_issues)} config.json quantization contract failure(s) "
+                f"(e.g. {fail_issues[0]['message']})"
+            )
+        if warn_issues:
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(
+                f"{len(warn_issues)} config.json quantization contract warning(s) "
+                f"(e.g. {warn_issues[0]['message']})"
+            )
     if total_zero_scales > 0:
         if fail_on_zero_scales:
             status = "FAIL"
         elif status == "PASS":
             status = "WARN"
+        forensics_note = ""
+        if zero_scale_forensics is not None and (
+            zero_scale_forensics["structured_zero_scales"] + zero_scale_forensics["partial_zero_blocks"]
+        ) > 0:
+            forensics_note = (
+                f" [{zero_scale_forensics['diagnosis']}: "
+                f"{zero_scale_forensics['whole_zero_rows']:,} whole zero rows, "
+                f"{zero_scale_forensics['whole_zero_cols']:,} whole zero cols, "
+                f"{zero_scale_forensics['partial_zero_blocks']:,} partial zero blocks]"
+            )
         reasons.append(
-            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_tensors)} tensor(s) "
+            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_tensors)} tensor(s){forensics_note} "
             "(verify against BF16 source for legitimately all-zero rows/blocks)"
         )
 
@@ -865,6 +923,8 @@ def audit_weights(
         "index_verified": index_verified,
         "reasons": reasons,
         "quant_config_detected": quant_info,
+        "config_contract_issues": config_contract_issues,
+        "zero_scale_forensics": zero_scale_forensics,
         "summary": {
             "shards": len(shard_paths),
             "index_verified": index_verified,
@@ -874,6 +934,7 @@ def audit_weights(
             "dtype_counts": dtype_counts,
             "quant_config_detected": quant_info["detected"],
             "inferred_scale_formats": inferred_scale_formats,
+            "config_contract_issues": len(config_contract_issues),
             "nonfinite_tensors": len(nonfinite_tensors),
             "nonfinite_total": total_nonfinite,
             "nan_total": total_nan,

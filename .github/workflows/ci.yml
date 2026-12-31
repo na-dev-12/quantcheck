@@ -64,7 +64,8 @@ jobs:
           with zipfile.ZipFile(whl) as zf:
               names = zf.namelist()
           assert any(n.endswith("LICENSE") for n in names), f"LICENSE missing from wheel: {names}"
-          print("Verified LICENSE bundled in", whl)
+          assert any(n.endswith("quantcheck/py.typed") for n in names), f"py.typed missing from wheel: {names}"
+          print("Verified LICENSE and py.typed bundled in", whl)
           '
           python -m venv /tmp/qc-wheel-test
           /tmp/qc-wheel-test/bin/pip install --upgrade pip
