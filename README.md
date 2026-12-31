@@ -42,7 +42,7 @@ Live verification covers `Qwen/Qwen3-0.6B` (`c1899de`) local MLX behavioral gate
 
 Full experimental protocols, checkpoint provenance, and statistical tables are in [`docs/BENCHMARK_REPORT.md`](docs/BENCHMARK_REPORT.md) and [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
 
-Companion Hugging Face dataset: [`nabilbw/llm-eval-quant-regressions`](https://huggingface.co/datasets/nabilbw/llm-eval-quant-regressions) (8 configs, 4,957 rows, 5 synthetic binary fixtures; Apache-2.0 for original contributions and derived audits — see dataset `LICENSE` and card for per-subset terms) bundles the structured GGUF `IQ1_M` audit receipts, tiny synthetic safetensors/GGUF fixtures, and paired `evalcheck` regression tables.
+Companion Hugging Face dataset: [`na-dev-12/llm-eval-quant-regressions`](https://huggingface.co/datasets/na-dev-12/llm-eval-quant-regressions) (8 configs, 4,957 rows, 5 synthetic binary fixtures; Apache-2.0 for original contributions and derived audits — see dataset `LICENSE` and card for per-subset terms) bundles the structured GGUF `IQ1_M` audit receipts, tiny synthetic safetensors/GGUF fixtures, and paired `evalcheck` regression tables.
 
 ---
 
