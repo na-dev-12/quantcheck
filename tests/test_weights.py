@@ -299,7 +299,9 @@ def test_config_gated_mxfp4_u8_e8m0_scales_and_zero_false_positives(tmp_path: Pa
         },
     )
     res_no = audit_weights(no_cfg)
-    assert res_no["status"] == "PASS"
+    # Nothing in this file could be checked, so the verdict is WARN, not PASS.
+    assert res_no["status"] == "WARN"
+    assert res_no["summary"]["scanned_tensors"] == 0
     assert res_no["summary"]["nonfinite_total"] == 0
     assert res_no["summary"]["subnormal_scales"] == 0
     assert res_no["summary"]["inferred_scale_formats"] == {}
@@ -650,6 +652,39 @@ def test_single_scale_is_judged_by_the_ceiling_only(tmp_path: Path) -> None:
     res = audit_weights(path)
     assert res["status"] == "WARN"
     assert res["summary"]["outlier_scales"] == 1
+
+
+def test_file_with_nothing_to_check_does_not_pass(tmp_path: Path) -> None:
+    ints = tmp_path / "ints.safetensors"
+    _write_safetensors(ints, {"a.weight": ("U32", [2], struct.pack("<2I", 1, 2))})
+    res = audit_weights(ints)
+    assert res["status"] == "WARN"
+    assert res["summary"]["scanned_tensors"] == 0
+    assert any("no values were checked" in r for r in res["reasons"])
+
+    empty = tmp_path / "empty.safetensors"
+    _write_safetensors(empty, {}, metadata={"format": "pt"})
+    res = audit_weights(empty)
+    assert res["status"] == "WARN"
+    assert res["summary"]["tensor_count"] == 0
+    assert any("no values were checked" in r for r in res["reasons"])
+
+
+def test_unknown_dtype_is_reported_not_skipped_silently(tmp_path: Path) -> None:
+    path = tmp_path / "model.safetensors"
+    _write_safetensors(
+        path,
+        {
+            "a.scales": ("C64", [1], struct.pack("<2f", float("nan"), 1.0)),
+            "b.scales": ("F32", [2], struct.pack("<2f", 0.5, 0.25)),
+        },
+    )
+    res = audit_weights(path)
+    assert res["status"] == "WARN"
+    assert res["summary"]["scanned_tensors"] == 1
+    assert res["summary"]["unknown_dtype_tensors"] == 1
+    assert res["unknown_dtype_detail"] == {"a.scales": "C64"}
+    assert any("a.scales (C64)" in r for r in res["reasons"])
 
 
 def _write_raw_header(path: Path, header_json: str, payload: bytes = b"") -> Path:

@@ -635,6 +635,8 @@ def audit_weights(
     zero_scale_tensors: dict[str, dict[str, int]] = {}
     subnormal_scale_tensors: dict[str, dict[str, int]] = {}
     outlier_scale_tensors: dict[str, dict[str, Any]] = {}
+    unknown_dtype_tensors: dict[str, str] = {}
+    value_scanned_tensors = 0
     constant_group_tensors: dict[str, dict[str, int]] = {}
     tensor_hashes: dict[str, str] = {}
     shard_summaries: list[dict[str, Any]] = []
@@ -733,7 +735,11 @@ def audit_weights(
                 scan_dtype = "F8_E8M0"
                 inferred_scale_formats["U8"] = "F8_E8M0"
 
+            if dtype not in DTYPE_WIDTH:
+                unknown_dtype_tensors[t_key] = dtype
+
             if scan_dtype is not None:
+                value_scanned_tensors += 1
                 if use_nvfp4_ue4m3:
                     stats = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale, nvfp4_unsigned_scale=True)
                 else:
@@ -942,6 +948,12 @@ def audit_weights(
 
     reasons: list[str] = []
     status = "PASS"
+    if value_scanned_tensors == 0:
+        # Nothing was read for NaN, Inf or bad scales, so PASS would be a claim with nothing behind it.
+        status = "WARN"
+        reasons.append(
+            f"0 float or scale tensors found to inspect among {total_tensors:,} tensor(s); no values were checked"
+        )
     if layout_errors:
         status = "FAIL"
         reasons.append(f"{len(layout_errors)} safetensors layout error(s)")
@@ -1004,6 +1016,15 @@ def audit_weights(
         if status == "PASS":
             status = "WARN"
         reasons.append(outlier_scale_reason(outlier_scale_tensors))
+    if unknown_dtype_tensors:
+        if status == "PASS":
+            status = "WARN"
+        shown = ", ".join(f"{n} ({d})" for n, d in list(unknown_dtype_tensors.items())[:5])
+        more = len(unknown_dtype_tensors) - min(len(unknown_dtype_tensors), 5)
+        reasons.append(
+            f"{len(unknown_dtype_tensors):,} tensor(s) have a dtype this tool does not know and were not checked: "
+            f"{shown}" + (f" and {more:,} more" if more else "")
+        )
 
     nz_ratio = (total_nonzero_constant_groups / total_checked_groups) if total_checked_groups else 0.0
     if nz_ratio > max_nonzero_constant_group_ratio:
@@ -1040,6 +1061,8 @@ def audit_weights(
             "shards": len(shard_paths),
             "index_verified": index_verified,
             "tensor_count": total_tensors,
+            "scanned_tensors": value_scanned_tensors,
+            "unknown_dtype_tensors": len(unknown_dtype_tensors),
             "file_bytes": total_file_bytes,
             "payload_bytes": total_payload_bytes,
             "dtype_counts": dtype_counts,
@@ -1075,6 +1098,7 @@ def audit_weights(
         "zero_scale_detail": zero_scale_tensors,
         "subnormal_scale_detail": subnormal_scale_tensors,
         "outlier_scale_detail": outlier_scale_tensors,
+        "unknown_dtype_detail": unknown_dtype_tensors,
         "constant_group_detail": constant_group_tensors,
     }
     if per_tensor_hashes:
