@@ -328,3 +328,31 @@ def test_reject_replaced_shard_and_read_fresh_bytes_on_retry(tmp_path: Path, mon
     result = fp.audit_fingerprint(a, compare_to=b)
     assert result["diff"]["summary"]["changed_value_same_code"] == 56
     assert result["diff"]["shards_a"][1]["file_sha256"] == original(victim)
+
+
+def test_compare_says_warn_when_files_differ_and_pass_when_only_the_layout_differs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    a, same, changed = tmp_path / "a", tmp_path / "same", tmp_path / "changed"
+    _parts(a, "one", 1)
+    _parts(same, "components", 1)  # same tensors, split across three files
+    _parts(changed, "one", 2)  # one scale edited
+
+    out = tmp_path / "same.json"
+    assert main(["fingerprint", str(a), "--compare", str(same), "--json-out", str(out)]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["status"] == "PASS"
+    assert res["diff"]["status"] == "PASS"
+    assert res["diff"]["summary"]["identical"] is True
+
+    out = tmp_path / "changed.json"
+    assert main(["fingerprint", str(a), "--compare", str(changed), "--json-out", str(out)]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["status"] == "WARN"
+    assert res["diff"]["status"] == "WARN"
+    assert res["diff"]["summary"]["identical"] is False
+    assert res["diff"]["summary"]["changed_scales"] == 1
+    assert any("the two checkpoints differ" in r for r in res["reasons"])
+
+    assert main(["fingerprint", str(a), "--compare", str(changed), "--strict"]) == 2
+    capsys.readouterr()

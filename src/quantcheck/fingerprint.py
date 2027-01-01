@@ -368,11 +368,14 @@ def _compare_shards(
 
     a.check()
     b.check()
+    # PASS here means the two checkpoints hold the same tensors, byte for byte. Anything else is WARN.
+    identical = not (changed_scales or changed_biases or changed_codes or changed_decoded_f32 or changed_float_tensors)
     return {
         "gate": "fingerprint_diff",
-        "status": "PASS",
+        "status": "PASS" if identical else "WARN",
         **provenance,
         "summary": {
+            "identical": identical,
             "matrices": total_matrices,
             "changed_matrices": changed_matrices,
             "groups": total_groups,
@@ -448,6 +451,14 @@ def audit_fingerprint(
             _ShardSet(Path(compare_to)),
             hashes_a={p: receipt["file_sha256"] for p, receipt in zip(shards, shard_receipts)},
         )
+        ds = diff_report["summary"]
+        if not ds["identical"]:
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(
+                f"the two checkpoints differ: {ds['changed_scales']:,} scale(s), {ds['changed_biases']:,} bias(es), "
+                f"{ds['changed_codes']:,} 4-bit code(s) and {ds['changed_float_tensors']:,} other tensor(s) changed"
+            )
         if diff_report["summary"]["changed_value_same_code"] > 0:
             reasons.append(
                 f"diff found {diff_report['summary']['changed_value_same_code']:,} weight(s) "

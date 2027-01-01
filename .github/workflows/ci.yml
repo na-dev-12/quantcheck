@@ -215,7 +215,7 @@ jobs:
           json-out: ${{ runner.temp }}/qc-gate-cmp.json
           md-out: ${{ runner.temp }}/qc-gate-cmp.md
 
-      - name: Action fingerprint --compare on resharded pair (expect PASS, exit 0)
+      - name: Action fingerprint --compare on resharded pair with one edited scale (expect WARN, exit 0)
         id: fp_cmp
         uses: ./
         with:
@@ -308,7 +308,7 @@ jobs:
           md = Path(os.environ["GATE_CMP_MD"]).read_text()
           assert "changed codes=0, changed values=56 (same code=56)" in md
 
-          assert os.environ["FP_CMP_STATUS"] == "PASS"
+          assert os.environ["FP_CMP_STATUS"] == "WARN"
           assert os.environ["FP_CMP_RC"] == "0"
 
           assert os.environ["DASH_STATUS"] == "PASS"
