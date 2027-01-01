@@ -1,10 +1,10 @@
 # quantcheck
 
-I wanted to know if a quantized model could load without complaint and still be broken inside. It can. Stock GPTQ in mlx-lm wrote me a 4-bit checkpoint that loaded fine and held 190,464 NaN and infinite values in its scales and biases.
+I wanted to know if a quantized model could load without complaint and still be broken inside. It can. A stock quantizer wrote me a 4-bit model that loaded fine and held 190,464 NaN and infinite values.
 
 quantcheck reads a model file and tells you if the numbers in it are broken, before you upload it or run it.
 
-It happened at the default batch size of 8. The fix changes one line in the quantizer. It is [open upstream](https://github.com/ml-explore/mlx-lm/pull/2230) and not merged yet. The [check log](https://huggingface.co/datasets/na-dev-12/format-vs-perplexity-qwen3-0.6b/blob/main/data/checks/gptq_batch8_finite.txt) lists the 6 tensors.
+The quantizer was GPTQ in mlx-lm, at its default batch size of 8, and the bad values sat in the scales and biases. The fix changes one line. It is [open upstream](https://github.com/ml-explore/mlx-lm/pull/2230) and not merged yet. The [check log](https://huggingface.co/datasets/na-dev-12/format-vs-perplexity-qwen3-0.6b/blob/main/data/checks/gptq_batch8_finite.txt) lists the 6 tensors.
 
 It is for anyone who quantizes models, or downloads quantized ones, and wants to know the file is sane before trusting it.
 
