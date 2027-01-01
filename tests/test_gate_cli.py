@@ -76,7 +76,7 @@ def test_cli_offline_gate_incomplete_coverage_is_pass_partial_and_strict_fails(t
     assert main(["gate", str(model_dir), "--offline", "--mode", "release", "--strict"]) == 2
 
     # Offline with traces still skips KL -> PASS_PARTIAL unless all 4 artifact gates ran
-    json_out = tmp_path / "receipt.json"
+    json_out = tmp_path / "gate.json"
     md_out = tmp_path / "scorecard.md"
     rc = main(
         [
@@ -94,11 +94,11 @@ def test_cli_offline_gate_incomplete_coverage_is_pass_partial_and_strict_fails(t
         ]
     )
     assert rc == 0
-    receipt = json.loads(json_out.read_text(encoding="utf-8"))
-    assert receipt["checkpoint_verdict"] == "PASS_PARTIAL"
-    assert receipt["coverage"]["kl"]["state"] == "skipped_offline"
-    assert receipt["coverage"]["order"]["state"] == "executed_unbound_trace"
-    assert receipt["coverage"]["chat"]["state"] == "executed_unbound_trace"
+    gate_report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert gate_report["checkpoint_verdict"] == "PASS_PARTIAL"
+    assert gate_report["coverage"]["kl"]["state"] == "skipped_offline"
+    assert gate_report["coverage"]["order"]["state"] == "executed_unbound_trace"
+    assert gate_report["coverage"]["chat"]["state"] == "executed_unbound_trace"
     md = md_out.read_text(encoding="utf-8")
     assert "quantcheck Pre-Release Gate" in md
     _assert_valid_markdown_tables(md)
@@ -366,9 +366,9 @@ def test_cli_gate_on_remote_preserves_pass_partial_and_skips_local_mlx(tmp_path:
             ]
         )
         assert rc == 0
-        receipt = json.loads(json_out.read_text(encoding="utf-8"))
-        assert receipt["checkpoint_verdict"] == "PASS_PARTIAL"
-        assert any("skipped local MLX behavioral gates" in a for a in receipt["runtime_advisories"])
+        gate_report = json.loads(json_out.read_text(encoding="utf-8"))
+        assert gate_report["checkpoint_verdict"] == "PASS_PARTIAL"
+        assert any("skipped local MLX behavioral gates" in a for a in gate_report["runtime_advisories"])
         md = md_out.read_text(encoding="utf-8")
         assert "PASS_PARTIAL" in md
         assert "partial:" in md

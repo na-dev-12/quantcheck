@@ -256,7 +256,7 @@ jobs:
           md-out: ${{ runner.temp }}/qc-sweep.md
           html-out: ${{ runner.temp }}/qc-sweep.html
 
-      - name: Verify action outcomes, outputs, and receipts
+      - name: Verify action outcomes, outputs, and JSON reports
         env:
           CLEAN_ST_STATUS: ${{ steps.clean_st.outputs.status }}
           CLEAN_ST_RC: ${{ steps.clean_st.outputs.exit-code }}
@@ -301,8 +301,8 @@ jobs:
           assert os.environ["NAN_ST_OUTCOME"] == "failure"
           assert os.environ["NAN_ST_STATUS"] == "FAIL"
           assert os.environ["NAN_ST_RC"] == "2"
-          nan_receipt = json.loads(Path(os.environ["NAN_ST_JSON"]).read_text())
-          assert nan_receipt["summary"]["nonfinite_total"] == 1
+          nan_report = json.loads(Path(os.environ["NAN_ST_JSON"]).read_text())
+          assert nan_report["summary"]["nonfinite_total"] == 1
 
           assert os.environ["NAN_GGUF_OUTCOME"] == "failure"
           assert os.environ["NAN_GGUF_STATUS"] == "FAIL"

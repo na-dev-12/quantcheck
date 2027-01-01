@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quantcheck"
 version = "0.7.0"
-description = "Pre-release integrity gate for quantized LLMs: catches nonfinite GPTQ scales, multi-token KL drift, <think> mode leaks, and order collapse."
+description = "Checks quantized model files (safetensors, GGUF) for NaN, Inf, zero and absurd scales before you upload or run them."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

@@ -185,12 +185,12 @@ def test_gate_reports_code_and_float_changes_past_first_chunk(tmp_path: Path) ->
             data["y.weight"] = (dtype, shape, raw[:-1] + bytes([raw[-1] ^ 1]))
         data["norm"] = ("F32", [1], struct.pack("<f", 1 if folder == a else 2))
         _write_st(folder / "second.safetensors", data)
-    receipt, card = tmp_path / "report.json", tmp_path / "score.md"
+    json_path, card = tmp_path / "report.json", tmp_path / "score.md"
     assert main([
         "gate", str(a), "--offline", "--compare", str(b),
-        "--json-out", str(receipt), "--md-out", str(card),
+        "--json-out", str(json_path), "--md-out", str(card),
     ]) == 0
-    report = json.loads(receipt.read_text())
+    report = json.loads(json_path.read_text())
     summary = report["runtime_diagnostics"]["fingerprint"]["diff"]["summary"]
     assert summary["changed_codes"] == summary["changed_decoded_f32"] == 1
     assert summary["changed_value_same_code"] == 0

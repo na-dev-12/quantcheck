@@ -1,4 +1,4 @@
-"""Gate 5: Cross-device affine tie-break probe, weight diffing, and reproducibility receipts."""
+"""Gate 5: Cross-device affine tie-break probe, weight diffing, and shard digests."""
 
 from __future__ import annotations
 
@@ -403,16 +403,16 @@ def audit_fingerprint(
     compare_to: str | Path | None = None,
     run_mlx_probe: bool = False,
 ) -> dict[str, Any]:
-    """Generate reproducibility receipt, optional MLX tie-break probe, and optional decoded-weight diff."""
+    """Record shard digests, with an optional MLX tie-break probe and an optional decoded-weight diff."""
     target_path = Path(target)
     source = _ShardSet(target_path) if compare_to is not None else None
     shards = source.paths if source else resolve_safetensors_paths(target_path)
-    shard_receipts = []
+    shard_digests = []
     for s in shards:
         _, raw_hdr, meta, hdr = read_safetensors_header(s)
         import hashlib
 
-        shard_receipts.append(
+        shard_digests.append(
             {
                 "file": s.name,
                 "file_bytes": s.stat().st_size,
@@ -449,7 +449,7 @@ def audit_fingerprint(
         diff_report = _compare_shards(
             source,
             _ShardSet(Path(compare_to)),
-            hashes_a={p: receipt["file_sha256"] for p, receipt in zip(shards, shard_receipts)},
+            hashes_a={p: entry["file_sha256"] for p, entry in zip(shards, shard_digests)},
         )
         ds = diff_report["summary"]
         if not ds["identical"]:
@@ -471,7 +471,7 @@ def audit_fingerprint(
         "target": str(target_path),
         "reasons": reasons,
         "environment": env_info,
-        "shards": shard_receipts,
+        "shards": shard_digests,
         "mlx_tiebreak_probe": mlx_probe,
         "diff": diff_report,
     }

@@ -231,7 +231,7 @@ def build_parser() -> argparse.ArgumentParser:
         pb.add_argument("--strict", action="store_true")
 
     # fingerprint
-    pf = sub.add_parser("fingerprint", help="Provenance receipt, CPU/GPU affine tie-break probe, and decoded-weight diff.")
+    pf = sub.add_parser("fingerprint", help="Shard digests, CPU/GPU affine tie-break probe, and decoded-weight diff.")
     pf.add_argument("target")
     pf.add_argument("--compare")
     pf.add_argument("--mlx-probe", action="store_true")

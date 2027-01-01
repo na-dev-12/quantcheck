@@ -67,7 +67,7 @@ def test_action_yml_has_no_shell_interpolation_or_bare_pypi_install() -> None:
     assert "${{" not in script, "Found unsafe ${{ ... }} interpolation inside action.yml run block"
     assert "HF_TOKEN" in script
     assert "--token" not in script
-    # Output path hardening: directory rejection, same-path collision guard, stale-receipt cleanup
+    # Output path hardening: directory rejection, same-path collision guard, stale-output cleanup
     assert '[ -d "${QC_JSON_OUT}" ]' in script
     assert '[ -d "${QC_MD_OUT}" ]' in script
     assert '[ -d "${QC_HTML_OUT}" ]' in script
@@ -113,7 +113,7 @@ def test_cli_accepts_double_dash_for_leading_dash_and_metacharacter_targets(tmp_
 
     tricky = tmp_path / "-leading-dash $(echo nope).safetensors"
     tricky.write_bytes(blob)
-    receipt = tmp_path / "out.json"
-    rc = main(["weights", "--strict", "--json-out", str(receipt), "--", str(tricky)])
+    out_json = tmp_path / "out.json"
+    rc = main(["weights", "--strict", "--json-out", str(out_json), "--", str(tricky)])
     assert rc == 0
-    assert json.loads(receipt.read_text(encoding="utf-8"))["status"] == "PASS"
+    assert json.loads(out_json.read_text(encoding="utf-8"))["status"] == "PASS"

@@ -38,7 +38,7 @@ inputs:
     required: false
     default: ""
   json-out:
-    description: "Optional path to write the JSON receipt. Defaults to a file in RUNNER_TEMP."
+    description: "Optional path to write the JSON report. Defaults to a file in RUNNER_TEMP."
     required: false
     default: ""
   md-out:
@@ -74,7 +74,7 @@ outputs:
     description: "CLI exit code (0 on PASS/WARN/PASS_PARTIAL without strict; non-zero on failure, typically 2)."
     value: ${{ steps.run.outputs.exit-code }}
   json-path:
-    description: "Path to the JSON receipt produced by this run (empty if no receipt was written)."
+    description: "Path to the JSON report produced by this run (empty if none was written)."
     value: ${{ steps.run.outputs.json-path }}
   md-path:
     description: "Path to the Markdown scorecard produced by gate/sweep runs (empty otherwise)."
@@ -227,7 +227,7 @@ runs:
           die "inputs 'json-out', 'md-out', and 'html-out' must not resolve to the same file"
         fi
 
-        # Clear any pre-existing output files so a failed run can never leave stale receipts behind.
+        # Clear any pre-existing output files so a failed run can never leave stale output behind.
         if [ -n "${QC_JSON_OUT}" ]; then
           rm -f -- "${QC_JSON_OUT}"
         fi

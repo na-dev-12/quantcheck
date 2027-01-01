@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce the quantcheck v0.7.0 zero-download HTTP 206 Range census across 35 pinned 2026 Hugging Face repositories."""
+"""Re-run the HTTP 206 Range scan of the 35 pinned Hugging Face repositories first recorded with quantcheck v0.7.0."""
 
 from __future__ import annotations
 

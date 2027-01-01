@@ -1102,18 +1102,18 @@ def audit_remote_safetensors(
             status = "FAIL"
         elif status == "PASS_PARTIAL":
             status = "WARN"
-        forensics_note = ""
+        pattern_note = ""
         if zero_scale_forensics is not None and (
             zero_scale_forensics["structured_zero_scales"] + zero_scale_forensics["partial_zero_blocks"]
         ) > 0:
-            forensics_note = (
+            pattern_note = (
                 f" [{zero_scale_forensics['diagnosis']}: "
                 f"{zero_scale_forensics['whole_zero_rows']:,} whole zero rows, "
                 f"{zero_scale_forensics['whole_zero_cols']:,} whole zero cols, "
                 f"{zero_scale_forensics['partial_zero_blocks']:,} partial zero blocks]"
             )
         reasons.append(
-            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_detail)} remote tensor(s){forensics_note}"
+            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_detail)} remote tensor(s){pattern_note}"
         )
     if total_subnormal_scales > 0:
         if status == "PASS_PARTIAL":
@@ -1233,7 +1233,7 @@ def audit_remote_safetensors(
 
 
 # ---------------------------------------------------------------------------
-# Zero-download remote HTTP 206 Range GGUF header + quantization block-scale auditor
+# Remote GGUF over HTTP 206 Range: header, tensor directory and a sample of block scales
 # ---------------------------------------------------------------------------
 
 
@@ -1992,7 +1992,7 @@ def audit_remote_gguf(
     max_full_tensor_bytes: int = 524_288,
     max_sample_bytes_per_window: int = 16_384,
 ) -> dict[str, Any]:
-    """Zero-download HTTP 206 Range audit of remote GGUF header, tensor directory, norms, and block scales."""
+    """Range-request scan of a remote GGUF: header, tensor directory, norms, and a sample of block scales."""
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
 

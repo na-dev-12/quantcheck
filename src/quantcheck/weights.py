@@ -1010,18 +1010,18 @@ def audit_weights(
             status = "FAIL"
         elif status == "PASS":
             status = "WARN"
-        forensics_note = ""
+        pattern_note = ""
         if zero_scale_forensics is not None and (
             zero_scale_forensics["structured_zero_scales"] + zero_scale_forensics["partial_zero_blocks"]
         ) > 0:
-            forensics_note = (
+            pattern_note = (
                 f" [{zero_scale_forensics['diagnosis']}: "
                 f"{zero_scale_forensics['whole_zero_rows']:,} whole zero rows, "
                 f"{zero_scale_forensics['whole_zero_cols']:,} whole zero cols, "
                 f"{zero_scale_forensics['partial_zero_blocks']:,} partial zero blocks]"
             )
         reasons.append(
-            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_tensors)} tensor(s){forensics_note} "
+            f"{total_zero_scales:,} exact-zero scale(s) across {len(zero_scale_tensors)} tensor(s){pattern_note} "
             "(verify against BF16 source for legitimately all-zero rows/blocks)"
         )
 

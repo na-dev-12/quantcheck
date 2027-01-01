@@ -265,7 +265,7 @@ def summarize_kl_vectors(
 ) -> dict[str, Any]:
     """Summarize exact token-level forward KL divergence and top-1/top-5 agreement.
 
-    Never emits IEEE Infinity or NaN into the returned dictionary so JSON receipts remain
+    Never emits IEEE Infinity or NaN into the returned dictionary so the JSON output stays
     strictly RFC 8259 compliant (`allow_nan=False`).
     """
     if len(ref_matrix) != len(cand_matrix) or len(ref_matrix) == 0:

@@ -1,4 +1,4 @@
-"""Tests for zero-download HTTP Range-request remote safetensors scanner."""
+"""Tests for the HTTP Range-request remote safetensors scanner."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Row-structured dead-neuron vs. quantizer-corruption forensics for exact-zero scale tensors."""
+"""Row-structured dead-neuron vs. quantizer-corruption analysis for exact-zero scale tensors."""
 
 from __future__ import annotations
 
@@ -333,7 +333,7 @@ def build_zero_scale_forensics(
     else:
         diagnosis = "MIXED_DEAD_NEURONS_AND_PARTIAL_ZEROS"
 
-    # MoE forensic breakdown: symmetric gate_proj/up_proj (or w1/w3) pairs & cross-layer fingerprints
+    # MoE breakdown: symmetric gate_proj/up_proj (or w1/w3) pairs & cross-layer fingerprints
     moe_summary: dict[str, Any] | None = None
     if moe_groups:
         symmetric_pairs_count_match = 0

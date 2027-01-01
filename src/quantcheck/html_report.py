@@ -867,8 +867,8 @@ def _render_savings_bar(bytes_dl: int | None, total_bytes: int | None, reqs: int
   </section>"""
 
 
-def _render_forensics_card(zsf: dict[str, Any]) -> str:
-    """Render the row-structured dead-neuron vs. quantizer-corruption MoE forensics card."""
+def _render_zero_scale_card(zsf: dict[str, Any]) -> str:
+    """Render the row-structured dead-neuron vs. quantizer-corruption MoE card."""
     diag = str(zsf.get("diagnosis") or "UNKNOWN")
     diag_cls = (
         "st-fail"
@@ -939,7 +939,7 @@ def _render_forensics_card(zsf: dict[str, Any]) -> str:
 
     return f"""
   <section class="card">
-    <h2>Row-Structured Zero-Scale &amp; MoE Forensics <span class="badge {diag_cls}">{_esc(diag)}</span></h2>
+    <h2>Row-Structured Zero-Scale &amp; MoE Pattern <span class="badge {diag_cls}">{_esc(diag)}</span></h2>
     <div class="kpi-grid" style="margin-bottom:8px">{fkpi_html}</div>
     {moe_table_html}
   </section>"""
@@ -1009,7 +1009,7 @@ def _render_weights_sections(w: dict[str, Any]) -> tuple[str, list[dict[str, Any
 
     zsf = w.get("zero_scale_forensics")
     if isinstance(zsf, dict) and (zsf.get("structured_zero_scales", 0) > 0 or zsf.get("partial_zero_blocks", 0) > 0):
-        parts.append(_render_forensics_card(zsf))
+        parts.append(_render_zero_scale_card(zsf))
 
     cc_issues = w.get("config_contract_issues") or []
     if cc_issues:
@@ -1450,7 +1450,7 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
             meta_bits.append(f"inferred_scales=[{inf_txt}]")
         if isinstance(rep.get("zero_scale_forensics"), dict):
             zsf_m = rep["zero_scale_forensics"]
-            meta_bits.append(f"forensics={zsf_m.get('diagnosis')}")
+            meta_bits.append(f"zero_scale_pattern={zsf_m.get('diagnosis')}")
 
         sweep_rows_js.append(
             {

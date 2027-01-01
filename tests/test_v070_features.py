@@ -1,4 +1,4 @@
-"""Tests for v0.7.0 capabilities: remote HTTP 206 GGUF auditor, zero-scale MoE forensics, and config.json contract verifier."""
+"""Tests for v0.7.0 capabilities: remote HTTP 206 GGUF scanner, zero-scale MoE pattern analysis, and config.json contract verifier."""
 
 from __future__ import annotations
 
@@ -325,7 +325,7 @@ def test_remote_gguf_layout_alignment_overlap_and_hf_auto_discovery(monkeypatch:
 
 
 # ---------------------------------------------------------------------------
-# 2. Row-Structured Dead-Neuron vs. Quantizer-Corruption MoE Forensics tests
+# 2. Row-structured dead-neuron vs. quantizer-corruption MoE tests
 # ---------------------------------------------------------------------------
 
 
@@ -373,7 +373,7 @@ def test_zero_scale_forensics_distinguishes_dead_rows_down_cols_symmetry_and_cro
         {"source_layers": [8, 9], "target_layers": [20, 21], "layer_shift": 12, "length": 2}
     ]
 
-    # Verify HTML report renders forensics card cleanly
+    # Verify HTML report renders the zero-scale card cleanly
     hdoc = render_html_report(res)
     assert "Row-Structured Zero-Scale" in hdoc
     assert "STRUCTURED_DEAD_NEURONS" in hdoc
