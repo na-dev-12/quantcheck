@@ -58,7 +58,7 @@ It reads safetensors and GGUF files, on disk or over `hf://` and `https://`.
 | A tensor whose bytes do not match its header | FAIL |
 | An NVFP4 scale with the sign bit set | FAIL |
 | A scale that is exactly zero, or a subnormal scale in safetensors | WARN |
-| A finite scale or MLX bias more than 1,000,000 times its tensor's median, or above 1e15 | WARN |
+| In safetensors, a finite scale or MLX bias more than 1,000,000 times its tensor's median, or above 1e15 | WARN |
 | 4-bit groups stuck on one code | WARN, or FAIL above 1% of groups |
 | `config.json` promises scales the file does not have | WARN or FAIL |
 | Nothing it could check, or a dtype it does not know | WARN |
@@ -68,7 +68,7 @@ There are more commands. `kl`, `order` and `chat` test how the model behaves, `f
 
 ## What it does not check
 
-A PASS means the numbers it read are finite and plausible. It does not mean the model is good, so you still need your own evals. A Hub scan reads only scales, biases, norms and other small float tensors, which is why the verdict above is PASS_PARTIAL. Flipped bits inside the packed 4-bit codes pass even on a full local scan, because every code is a valid code.
+A PASS means the numbers it read are finite and plausible. It does not mean the model is good, so you still need your own evals. A Hub scan reads only scales, biases, norms and other small float tensors, which is why the verdict above is PASS_PARTIAL. Flipped bits inside the packed 4-bit codes pass even on a full local scan, because every code is a valid code. A GGUF scale that is finite but absurdly large also passes, because that check runs on safetensors only.
 
 ## Tests
 
