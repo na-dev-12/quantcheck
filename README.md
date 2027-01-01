@@ -4,9 +4,9 @@ I wanted to know if a quantized model could load without complaint and still be 
 
 quantcheck reads a model file and tells you if the numbers in it are broken, before you upload it or run it.
 
-It happened at batch size 8. The fix is one line in the quantizer, and it is [open upstream](https://github.com/ml-explore/mlx-lm/pull/2230), not merged yet. The [check log](https://huggingface.co/datasets/na-dev-12/format-vs-perplexity-qwen3-0.6b/blob/main/data/checks/gptq_batch8_finite.txt) lists the 6 tensors.
+It happened at the default batch size of 8. The fix changes one line in the quantizer. It is [open upstream](https://github.com/ml-explore/mlx-lm/pull/2230) and not merged yet. The [check log](https://huggingface.co/datasets/na-dev-12/format-vs-perplexity-qwen3-0.6b/blob/main/data/checks/gptq_batch8_finite.txt) lists the 6 tensors.
 
-It is for anyone who quantizes models, or downloads quantized ones, and wants a fast check that the file is sane.
+It is for anyone who quantizes models, or downloads quantized ones, and wants to know the file is sane before trusting it.
 
 ## Install
 
@@ -99,4 +99,4 @@ python scripts/mutation_check.py
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Copyright 2026 Nabil Azim. Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
