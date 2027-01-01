@@ -539,3 +539,43 @@ def test_gguf_modern_chunk_boundary_empty_and_three_duplicates(tmp_path: Path, m
     assert list(res["invalid_scale_detail"]) == ["chunk_dup.gguf:dup.w"]
     assert list(res["zero_scale_detail"]) == ["chunk_dup.gguf:dup.w"]
     assert set(res["subnormal_scale_detail"]) == {"dup.w", "chunk_dup.gguf:dup.w"}
+
+
+def test_gguf_with_nothing_to_check_does_not_pass(tmp_path: Path) -> None:
+    ints = tmp_path / "ints.gguf"
+    _write_synthetic_gguf(ints, [("tok.ids", [4], 26, struct.pack("<4i", 1, 2, 3, 4))])
+    res = audit_gguf_weights(ints)
+    assert res["status"] == "WARN"
+    assert res["summary"]["scanned_tensors"] == 0
+    assert any("no values were checked" in r for r in res["reasons"])
+
+    empty = tmp_path / "empty.gguf"
+    _write_synthetic_gguf(empty, [])
+    res = audit_gguf_weights(empty)
+    assert res["status"] == "WARN"
+    assert res["summary"]["tensor_count"] == 0
+    assert any("no values were checked" in r for r in res["reasons"])
+
+    floats = tmp_path / "floats.gguf"
+    _write_synthetic_gguf(floats, [("norm.weight", [2], 0, struct.pack("<2f", 0.5, 0.25))])
+    res = audit_gguf_weights(floats)
+    assert res["status"] == "PASS"
+    assert res["summary"]["scanned_tensors"] == 1
+
+
+def test_gguf_absurd_length_field_is_a_clear_error(tmp_path: Path) -> None:
+    import pytest
+
+    from quantcheck.cli import main
+
+    # One tensor whose name claims to be 2**60 bytes long.
+    bad = tmp_path / "hugestr.gguf"
+    bad.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 0) + struct.pack("<Q", 1 << 60) + b"abc")
+    with pytest.raises(ValueError, match="Unexpected EOF reading GGUF header"):
+        audit_gguf_weights(bad)
+
+    out = tmp_path / "out.json"
+    assert main(["weights", str(bad), "--json-out", str(out)]) == 2
+    import json
+
+    assert json.loads(out.read_text(encoding="utf-8"))["status"] == "ERROR"

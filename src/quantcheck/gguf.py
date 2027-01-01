@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import struct
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,13 @@ GGML_TYPES: dict[int, tuple[str, int, int, tuple[int, ...]]] = {
 
 
 def _read_exact(f: Any, n: int) -> bytes:
+    # A corrupt length field can ask for exabytes. Compare with what is left in the file before reading.
+    try:
+        left = os.fstat(f.fileno()).st_size - f.tell()
+    except (AttributeError, OSError):
+        left = None
+    if left is not None and n > left:
+        raise ValueError(f"Unexpected EOF reading GGUF header (wanted {n} bytes, got {max(left, 0)})")
     buf = f.read(n)
     if len(buf) != n:
         raise ValueError(f"Unexpected EOF reading GGUF header (wanted {n} bytes, got {len(buf)})")
@@ -314,6 +322,7 @@ def audit_gguf_weights(
         raise FileNotFoundError(f"GGUF path not found: {target_path}")
 
     total_tensors = 0
+    value_checked_tensors = 0
     total_file_bytes = 0
     total_blocks_checked = 0
     total_scales_checked = 0
@@ -369,6 +378,7 @@ def audit_gguf_weights(
                 continue
 
             raw = mm[lo:hi]
+            value_checked = True
             if gtype in _GGML_INT_TYPES:
                 # Exact integer element span already verified above; integers cannot encode NaN/Inf.
                 continue
@@ -610,7 +620,10 @@ def audit_gguf_weights(
                     total_subnormal_scales += t_sub
             else:
                 # Knowing a block's size does not mean we checked its values.
+                value_checked = False
                 unknown_tensors.append({"shard": shard.name, "name": name, "ggml_type": gtype})
+            if value_checked and n_elems > 0:
+                value_checked_tensors += 1
 
         shard_summaries.append(
             {
@@ -627,6 +640,12 @@ def audit_gguf_weights(
     reasons: list[str] = []
     info_notes: list[str] = []
     status = "PASS"
+    if value_checked_tensors == 0:
+        # Nothing was read for NaN, Inf or bad scales, so PASS would be a claim with nothing behind it.
+        status = "WARN"
+        reasons.append(
+            f"0 float tensors or block scales found to inspect among {total_tensors:,} tensor(s); no values were checked"
+        )
     if layout_errors:
         status = "FAIL"
         reasons.append(f"{len(layout_errors)} GGUF layout error(s)")
@@ -677,6 +696,7 @@ def audit_gguf_weights(
         "summary": {
             "shards": len(files),
             "tensor_count": total_tensors,
+            "scanned_tensors": value_checked_tensors,
             "unknown_tensor_count": len(unknown_tensors),
             "file_bytes": total_file_bytes,
             "dtype_counts": type_counts,
