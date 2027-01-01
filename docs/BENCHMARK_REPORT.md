@@ -145,10 +145,10 @@ On the unprefixed 24-item smoke probe, `Refined-Sequence` collapsed to `0/24` bo
 | Checkpoint | Teacher-Forced Chat NLL (64 Qs) | First-Token NLL | Leading Tags / 64 (Held-Out Suite) [95% Wilson CI] | Any Tag / 64 | Repetition Loops / 64 | EOS Stops / 64 | Built-In Zero-Overlap 32-Prompt Leaks |
 |---|---:|---:|---|---:|---:|---:|---|
 | **Calibrated** | 2.565 | 8.181 | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `0` | `31` | n/a |
-| **Stock Mixed 4/6** | n/a |, | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `0` | `25` | n/a |
-| **Stock GPTQ (b=1)** | n/a |, | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `0` | `30` | n/a |
-| **GPTQ Batch-8 + FP32 cast** | n/a |, | n/a |, | n/a |, | `0/32` (`0` loops, `PASS`) |
-| **Community 4-bit** | n/a |, | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `1` | `23` | n/a |
+| **Stock Mixed 4/6** | n/a | n/a | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `0` | `25` | n/a |
+| **Stock GPTQ (b=1)** | n/a | n/a | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `0` | `30` | n/a |
+| **GPTQ Batch-8 + FP32 cast** | n/a | n/a | n/a | n/a | n/a | n/a | `0/32` (`0` loops, `PASS`) |
+| **Community 4-bit** | n/a | n/a | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `1` | `23` | n/a |
 | **GPTQ Refined** | 2.872 | 9.401 | `0/64` `[0.0%, 5.7%]` (`PASS`) | `0` | `0` | `30` | n/a |
 | **Refined-Sequence** | **3.824** | **13.856** | **`30/64`** `[35.2%, 58.9%]` (**`FAIL`**: `10` `<think>`, `20` `</think>`) | **`32`** | **`7`** (`10.9%`, **`FAIL`**) | `10` | **`17/32`** (`53.1%`, `4` `<think>`, `13` `</think>`, 12/16 families) |
 
