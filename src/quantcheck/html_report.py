@@ -1,4 +1,4 @@
-"""Self-contained interactive HTML report generator (zero external CDN dependencies, XSS-hardened)."""
+"""Self-contained interactive HTML report generator (no external scripts or styles; values are HTML-escaped)."""
 
 from __future__ import annotations
 

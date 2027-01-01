@@ -1,4 +1,4 @@
-"""Zero-dependency exact binomial / Wilson CI and McNemar significance helpers."""
+"""Standard-library exact binomial / Wilson CI and McNemar significance helpers."""
 
 from __future__ import annotations
 

@@ -24,7 +24,7 @@ class McqScoreResult:
 
 
 class OpenAICompatBackend:
-    """Zero-dependency HTTP backend for llama-server, vLLM, SGLang, or Ollama OpenAI-compatible APIs."""
+    """Standard-library HTTP backend for llama-server, vLLM, SGLang, or Ollama OpenAI-compatible APIs."""
 
     def __init__(
         self,
