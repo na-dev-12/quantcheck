@@ -38,6 +38,13 @@ jobs:
           quantcheck --version
           quantcheck --help > /dev/null
 
+      - name: Plant bugs in the checker and confirm the tests catch each one
+        if: matrix.python-version == '3.12'
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python scripts/mutation_check.py
+
   build-wheel:
     runs-on: ubuntu-latest
     steps:
