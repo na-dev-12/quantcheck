@@ -54,7 +54,7 @@ In the parts it read, `quantcheck` found `0` nonfinite values and `0` invalid NV
 
 ## Checked again on the current code
 
-- Adding up the table rows gives the same totals as the text: 35 rows, `416` shards, `564,736` tensors, `27` `PASS_PARTIAL` and `8` `WARN`, `9,359,292,755` NVFP4 and `17,816,587,776` MXFP4 scale elements, and `2,592,509` GGUF super-blocks. The size columns are rounded to two decimals, and they add up to `1,533.68 GB` of files and `33.77 GB` read.
+- Adding up the table rows gives the same totals as the text: 35 rows, `416` shards, `564,736` tensors, `27` `PASS_PARTIAL` and `8` `WARN`, `9,359,292,755` NVFP4 and `17,816,587,776` MXFP4 scale elements, and `2,592,509` GGUF super-blocks. The size columns are rounded to two decimals, and they add up to `1,533.68 GB` of files and `33.77 GB` read. The Hub's own file listings at the pinned commits give `1,533,672,962,087` bytes for the `416` files, which is the `1,533.67 GB` in the text, and `85,164,745,696` bytes for the `8` GGUF files.
 - On 2027-01-01 I re-ran 12 of the 35 rows with the current code: `Qwen3.8-27B-FP8`, `Qwen3-32B-FP8`, `Qwen3-14B-FP8`, `Qwen3-4B-Instruct-2507-FP8`, `FLUX.2-klein-4b-fp8`, `Llama-3.2-1B-Instruct-4bit`, `Qwen3-0.6B-4bit`, `Qwen2.5-Coder-7B-Instruct-4bit`, `parakeet-tdt-0.6b-v3`, `Qwen3-0.6B-UD-IQ1_M.gguf`, `gemma-3-1b-it-Q4_K_M.gguf` and `Llama-3.2-1B-Instruct-IQ4_XS.gguf`. All 12 gave the same verdict and tensor count as the table. The other 23 rows were not re-run.
 - The newer check for finite but absurd scales and biases raised no warning on any of those 12.
 
