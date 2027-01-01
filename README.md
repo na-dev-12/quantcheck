@@ -57,7 +57,7 @@ It reads safetensors and GGUF files, on disk or over `hf://` and `https://`.
 | NaN or Inf in a float tensor (BF16, F16, F32, F64, FP8) | FAIL |
 | A tensor whose bytes do not match its header | FAIL |
 | An NVFP4 scale with the sign bit set | FAIL |
-| A scale that is exactly zero, or subnormal | WARN |
+| A scale that is exactly zero, or a subnormal scale in safetensors | WARN |
 | A finite scale or MLX bias more than 1,000,000 times its tensor's median, or above 1e15 | WARN |
 | 4-bit groups stuck on one code | WARN, or FAIL above 1% of groups |
 | `config.json` promises scales the file does not have | WARN or FAIL |
