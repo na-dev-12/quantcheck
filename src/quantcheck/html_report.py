@@ -1514,9 +1514,15 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
     </div>
   </section>""")
 
+    # Say how much was read, not only how big the files are: a remote sweep reads a small part of each file.
+    read_bytes = s.get("total_bytes_downloaded")
+    if isinstance(read_bytes, int) and s.get("total_file_bytes"):
+        size_label = f"{_fmt_bytes(read_bytes)} read of {_fmt_bytes(s.get('total_file_bytes'))}"
+    else:
+        size_label = f"{_fmt_bytes(s.get('total_file_bytes'))} in files"
     return _render_shell(
         f"Hugging Face Hub Integrity Sweep ({len(results)} Checkpoints)",
-        f"{_fmt_bytes(s.get('total_file_bytes'))} audited | {s.get('total_tensors', 0):,} tensors | {s.get('total_scale_elements', 0):,} scale elements",
+        f"{size_label} | {s.get('total_tensors', 0):,} tensors | {s.get('total_scale_elements', 0):,} scale elements",
         str(report.get("overall_status") or report.get("status") or "ERROR"),
         "\n".join(parts),
         {"kind": "sweep", "sweep_rows": sweep_rows_js},

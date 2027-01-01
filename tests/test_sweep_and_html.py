@@ -598,3 +598,41 @@ def test_html_copy_cli_quotes_metacharacters_leading_dash_and_has_file_fallback(
         else:
             assert shlex.split(repro) == ["quantcheck", "weights", target]
 
+
+def test_sweep_html_says_how_much_was_read_not_that_the_whole_size_was_checked() -> None:
+    payload = {
+        "gate": "sweep",
+        "status": "PASS_PARTIAL",
+        "overall_status": "PASS_PARTIAL",
+        "elapsed_sec": 0.5,
+        "workers": 1,
+        "summary": {
+            "total_targets": 1,
+            "remote_targets": 1,
+            "status_counts": {"PASS_PARTIAL": 1},
+            "total_shards": 1,
+            "total_tensors": 3,
+            "total_scanned_tensors": 2,
+            "total_scale_elements": 4,
+            "total_file_bytes": 2_000_000_000,
+            "total_bytes_downloaded": 50_000_000,
+            "remote_total_file_bytes": 2_000_000_000,
+            "remote_bytes_downloaded": 50_000_000,
+            "total_http_range_requests": 3,
+        },
+        "results": [
+            {
+                "target": "hf://org/model@abc",
+                "status": "PASS_PARTIAL",
+                "format": "safetensors_remote",
+                "elapsed_sec": 0.5,
+                "report": {"status": "PASS_PARTIAL", "format": "safetensors_remote", "summary": {}, "reasons": []},
+            }
+        ],
+    }
+    doc = render_html_report(payload)
+    subtitle = re.search(r'<p class="subtitle">(.*?)</p>', doc, flags=re.DOTALL)
+    assert subtitle is not None
+    assert "50.00 MB read of 2.00 GB" in subtitle.group(1)
+    assert "audited" not in subtitle.group(1)
+
