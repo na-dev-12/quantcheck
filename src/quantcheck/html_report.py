@@ -1336,7 +1336,7 @@ def _render_sweep_html(report: dict[str, Any]) -> str:
     kpis = [
         ("Models Scanned", _fmt_int(s.get("total_targets", len(results))), f"{s.get('total_shards', 0):,} shard(s)"),
         ("Pass / Partial", _fmt_int(sc.get("PASS", 0) + sc.get("PASS_PARTIAL", 0)), f"PASS={sc.get('PASS', 0)} PARTIAL={sc.get('PASS_PARTIAL', 0)}"),
-        ("Warnings", _fmt_int(sc.get("WARN", 0)), "zero/subnormal scales or tied head"),
+        ("Warnings", _fmt_int(sc.get("WARN", 0)), "the reason is in each row"),
         ("Fail / Error", _fmt_int(sc.get("FAIL", 0) + sc.get("ERROR", 0) + sc.get("UNSUPPORTED", 0)), f"nonfinite={s.get('total_nonfinite', 0):,} inv={s.get('total_invalid_scales', 0):,}"),
         ("Total Tensors", _fmt_int(s.get("total_tensors", 0)), f"scanned={s.get('total_scanned_tensors', 0):,}"),
         ("Scale Elements", _fmt_int(s.get("total_scale_elements", 0)), f"zero={s.get('total_zero_scales', 0):,} sub={s.get('total_subnormal_scales', 0):,}"),
