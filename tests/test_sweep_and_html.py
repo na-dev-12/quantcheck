@@ -1,4 +1,4 @@
-"""Tests for `quantcheck sweep` CLI and XSS-hardened self-contained HTML reports."""
+"""Tests for `quantcheck sweep` CLI and self-contained, HTML-escaped reports."""
 
 from __future__ import annotations
 
