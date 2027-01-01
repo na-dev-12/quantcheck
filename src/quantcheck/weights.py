@@ -60,6 +60,58 @@ def _is_scale_tensor_name(name: str) -> bool:
     return name in _SCALE_EXACT_NAMES or name.endswith(_SCALE_SUFFIXES)
 
 
+# A finite scale can still be absurd: one flipped exponent bit turns -0.005 into -1.7e36.
+# Both limits are deliberately loose and only ever produce WARN.
+OUTLIER_SCALE_RATIO = 1.0e6
+OUTLIER_SCALE_CEILING = 1.0e15
+_OUTLIER_DTYPES: tuple[str, ...] = ("BF16", "F16", "F32", "F64")
+_MAG_BINS = 32768
+
+
+def _magnitude_bins(dtype: str) -> tuple[np.ndarray, int, int]:
+    """Lower edge of each magnitude bin, plus the first normal and first nonfinite bin.
+
+    A bin is the top 16 bits of the element with the sign bit dropped, so bins sort by |value|.
+    """
+    keys = np.arange(_MAG_BINS, dtype=np.uint64)
+    with np.errstate(invalid="ignore"):
+        if dtype == "F16":
+            return keys.astype("<u2").view("<f2").astype(np.float64), 0x0400, 0x7C00
+        if dtype in ("BF16", "F32"):
+            return (keys.astype("<u4") << np.uint32(16)).view("<f4").astype(np.float64), 0x0080, 0x7F80
+        return (keys << np.uint64(48)).view("<f8"), 0x0010, 0x7FF0
+
+
+def _outlier_scale_stats(hist: np.ndarray, dtype: str) -> dict[str, Any]:
+    """Count finite scales far above their tensor's median, or above an absolute ceiling.
+
+    Zeros and subnormals are left out of the median; they are reported separately.
+    """
+    edges, first_normal, first_nonfinite = _magnitude_bins(dtype)
+    pop = hist[first_normal:first_nonfinite]
+    n = int(pop.sum())
+    if n == 0:
+        return {"outlier": 0, "median_abs": None, "largest_abs": None}
+    pop_edges = edges[first_normal:first_nonfinite]
+    median = float(pop_edges[int(np.searchsorted(np.cumsum(pop), (n + 1) // 2))])
+    largest = float(pop_edges[int(np.nonzero(pop)[0][-1])])
+    flagged = pop_edges >= OUTLIER_SCALE_CEILING
+    if n >= 2:
+        flagged |= pop_edges > median * OUTLIER_SCALE_RATIO
+    return {"outlier": int(pop[flagged].sum()), "median_abs": median, "largest_abs": largest}
+
+
+def outlier_scale_reason(detail: dict[str, dict[str, Any]]) -> str:
+    """One line naming the worst tensor, for the reasons list."""
+    total = sum(int(d["outlier"]) for d in detail.values())
+    worst_name, worst = max(detail.items(), key=lambda kv: kv[1]["largest_abs"])
+    return (
+        f"{total:,} finite scale(s) across {len(detail)} tensor(s) are more than "
+        f"{OUTLIER_SCALE_RATIO:,.0f}x their tensor's median or above {OUTLIER_SCALE_CEILING:g} "
+        f"(largest about {worst['largest_abs']:.3g} in {worst_name}, median there about {worst['median_abs']:.3g})"
+    )
+
+
 def _detect_quant_config(config: dict[str, Any] | None) -> dict[str, Any]:
     """Conservatively detect explicit MXFP4 (U8 E8M0) and NVFP4 (UE4M3) declarations in config.json."""
     if not isinstance(config, dict):
@@ -289,7 +341,7 @@ def _scan_float_bytes(
     nvfp4_unsigned_scale: bool = False,
 ) -> dict[str, int]:
     """Scan BF16/F16/F32/F64/F8_E4M3/F8_E5M2/F8_E8M0 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal."""
-    out = {
+    out: dict[str, Any] = {
         "nan": 0,
         "pos_inf": 0,
         "neg_inf": 0,
@@ -297,6 +349,7 @@ def _scan_float_bytes(
         "zero": 0,
         "subnormal": 0,
     }
+    mag_hist = np.zeros(_MAG_BINS, dtype=np.int64) if (is_scale and dtype in _OUTLIER_DTYPES) else None
     if dtype == "F8_E4M3":
         if is_scale and nvfp4_unsigned_scale:
             # NVFP4 unsigned UE4M3 scale: 0x7F/0xFF are NaN, 0x80..0xFE have an invalid sign bit, 0x00 zero, 0x01..0x07 subnormal.
@@ -352,6 +405,8 @@ def _scan_float_bytes(
         u16 = buf.view("<u2")
         for start in range(0, u16.size, chunk_elems):
             x = u16[start : start + chunk_elems]
+            if mag_hist is not None:
+                mag_hist += np.bincount(x & 0x7FFF, minlength=_MAG_BINS)
             exp = x & 0x7F80
             frac = x & 0x007F
             is_nf = exp == 0x7F80
@@ -370,6 +425,8 @@ def _scan_float_bytes(
         u16 = buf.view("<u2")
         for start in range(0, u16.size, chunk_elems):
             x = u16[start : start + chunk_elems]
+            if mag_hist is not None:
+                mag_hist += np.bincount(x & 0x7FFF, minlength=_MAG_BINS)
             exp = x & 0x7C00
             frac = x & 0x03FF
             is_nf = exp == 0x7C00
@@ -387,9 +444,14 @@ def _scan_float_bytes(
     elif dtype in ("F32", "F64"):
         np_dt = np.float32 if dtype == "F32" else np.float64
         arr = buf.view(np_dt)
+        bits = buf.view("<u4" if dtype == "F32" else "<u8")
+        top_shift = 16 if dtype == "F32" else 48
         tiny = float(np.finfo(np_dt).tiny)
         for start in range(0, arr.size, chunk_elems):
             x = arr[start : start + chunk_elems]
+            if mag_hist is not None:
+                top = (bits[start : start + chunk_elems] >> top_shift) & 0x7FFF
+                mag_hist += np.bincount(top.astype(np.intp), minlength=_MAG_BINS)
             out["nan"] += int(np.count_nonzero(np.isnan(x)))
             out["pos_inf"] += int(np.count_nonzero(np.isposinf(x)))
             out["neg_inf"] += int(np.count_nonzero(np.isneginf(x)))
@@ -398,6 +460,8 @@ def _scan_float_bytes(
                 out["zero"] += int(np.count_nonzero(ax == 0.0))
                 out["subnormal"] += int(np.count_nonzero((ax > 0.0) & (ax < tiny)))
     out["nonfinite"] = out["nan"] + out["pos_inf"] + out["neg_inf"]
+    if mag_hist is not None:
+        out.update(_outlier_scale_stats(mag_hist, dtype))
     return out
 
 
@@ -538,6 +602,7 @@ def audit_weights(
     invalid_scale_tensors: dict[str, dict[str, Any]] = {}
     zero_scale_tensors: dict[str, dict[str, int]] = {}
     subnormal_scale_tensors: dict[str, dict[str, int]] = {}
+    outlier_scale_tensors: dict[str, dict[str, Any]] = {}
     constant_group_tensors: dict[str, dict[str, int]] = {}
     tensor_hashes: dict[str, str] = {}
     shard_summaries: list[dict[str, Any]] = []
@@ -553,6 +618,7 @@ def audit_weights(
     total_invalid_scales = 0
     total_zero_scales = 0
     total_subnormal_scales = 0
+    total_outlier_scales = 0
     total_scale_elements = 0
     total_nonzero_constant_groups = 0
     total_all_zero_groups = 0
@@ -684,6 +750,14 @@ def audit_weights(
                             "size": n_elem,
                         }
                         total_subnormal_scales += stats["subnormal"]
+                    if stats.get("outlier", 0) > 0:
+                        outlier_scale_tensors[t_key] = {
+                            "outlier": stats["outlier"],
+                            "size": n_elem,
+                            "largest_abs": stats["largest_abs"],
+                            "median_abs": stats["median_abs"],
+                        }
+                        total_outlier_scales += stats["outlier"]
 
             if dtype == "U32" and name.endswith(".weight"):
                 prefix = name[: -len(".weight")]
@@ -894,6 +968,11 @@ def audit_weights(
             f"{total_subnormal_scales:,} subnormal scale(s) across {len(subnormal_scale_tensors)} tensor(s)"
         )
 
+    if total_outlier_scales > 0:
+        if status == "PASS":
+            status = "WARN"
+        reasons.append(outlier_scale_reason(outlier_scale_tensors))
+
     nz_ratio = (total_nonzero_constant_groups / total_checked_groups) if total_checked_groups else 0.0
     if nz_ratio > max_nonzero_constant_group_ratio:
         status = "FAIL"
@@ -947,6 +1026,8 @@ def audit_weights(
             "zero_scale_tensors": len(zero_scale_tensors),
             "subnormal_scales": total_subnormal_scales,
             "subnormal_scale_tensors": len(subnormal_scale_tensors),
+            "outlier_scales": total_outlier_scales,
+            "outlier_scale_tensors": len(outlier_scale_tensors),
             "checked_4bit_groups": total_checked_groups,
             "constant_code_groups": total_nonzero_constant_groups + total_all_zero_groups,
             "nonzero_constant_groups": total_nonzero_constant_groups,
@@ -961,6 +1042,7 @@ def audit_weights(
         "invalid_scale_detail": invalid_scale_tensors,
         "zero_scale_detail": zero_scale_tensors,
         "subnormal_scale_detail": subnormal_scale_tensors,
+        "outlier_scale_detail": outlier_scale_tensors,
         "constant_group_detail": constant_group_tensors,
     }
     if per_tensor_hashes:

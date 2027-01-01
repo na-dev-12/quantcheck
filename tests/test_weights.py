@@ -593,3 +593,60 @@ def test_local_multishard_index_validation(tmp_path: Path) -> None:
 
 
 
+
+
+def _one_scale_file(tmp_path: Path, dtype: str, raw: bytes, n: int) -> Path:
+    path = tmp_path / "model.safetensors"
+    _write_safetensors(path, {"model.layers.0.mlp.fc.scales": (dtype, [n, 1], raw)})
+    return path
+
+
+def test_one_flipped_exponent_bit_in_a_bf16_scale_warns(tmp_path: Path) -> None:
+    rng = np.random.default_rng(0)
+    scales = _f32_to_bf16_u16(-rng.uniform(0.002, 0.02, size=256).astype(np.float32))
+    scales[0] = 0xBBA4  # -0.005
+    path = _one_scale_file(tmp_path, "BF16", scales.tobytes(), 256)
+    assert audit_weights(path)["status"] == "PASS"
+
+    scales[0] ^= 0x4000  # one bit: -0.005 becomes about -1.7e36, still finite
+    path = _one_scale_file(tmp_path, "BF16", scales.tobytes(), 256)
+    res = audit_weights(path)
+    assert res["status"] == "WARN"
+    assert res["summary"]["nonfinite_total"] == 0
+    assert res["summary"]["outlier_scales"] == 1
+    assert res["summary"]["outlier_scale_tensors"] == 1
+    detail = res["outlier_scale_detail"]["model.layers.0.mlp.fc.scales"]
+    assert detail["outlier"] == 1
+    assert detail["largest_abs"] > 1e36
+    assert 0.002 < detail["median_abs"] < 0.02
+    assert any("finite scale(s)" in r for r in res["reasons"])
+
+
+def test_absurd_finite_scale_warns_for_f16_f32_f64(tmp_path: Path) -> None:
+    for dtype, np_dt, absurd in (("F16", "<f2", 60000.0), ("F32", "<f4", 1.0e30), ("F64", "<f8", 1.0e200)):
+        vals = np.full(64, 0.01, dtype=np_dt)
+        path = _one_scale_file(tmp_path, dtype, vals.tobytes(), 64)
+        assert audit_weights(path)["status"] == "PASS", dtype
+        vals[7] = absurd
+        path = _one_scale_file(tmp_path, dtype, vals.tobytes(), 64)
+        res = audit_weights(path)
+        assert res["status"] == "WARN", dtype
+        assert res["summary"]["outlier_scales"] == 1, dtype
+
+
+def test_wide_but_plausible_scale_spread_still_passes(tmp_path: Path) -> None:
+    # Five orders of magnitude inside one tensor is unusual but not absurd.
+    vals = np.geomspace(1.0e-4, 10.0, num=128).astype("<f4")
+    path = _one_scale_file(tmp_path, "F32", vals.tobytes(), 128)
+    res = audit_weights(path)
+    assert res["status"] == "PASS"
+    assert res["summary"]["outlier_scales"] == 0
+
+
+def test_single_scale_is_judged_by_the_ceiling_only(tmp_path: Path) -> None:
+    path = _one_scale_file(tmp_path, "F32", np.array([1000.0], dtype="<f4").tobytes(), 1)
+    assert audit_weights(path)["status"] == "PASS"
+    path = _one_scale_file(tmp_path, "F32", np.array([1.0e20], dtype="<f4").tobytes(), 1)
+    res = audit_weights(path)
+    assert res["status"] == "WARN"
+    assert res["summary"]["outlier_scales"] == 1

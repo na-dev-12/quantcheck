@@ -112,6 +112,35 @@ def test_remote_range_scan_skips_packed_weights_and_catches_nan() -> None:
         server.server_close()
 
 
+def test_remote_flags_one_flipped_exponent_bit_in_a_scale() -> None:
+    raw = bytearray(_build_st_bytes())
+    hlen = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8 : 8 + hlen])
+    lo = 8 + hlen + header["layer.scales"]["data_offsets"][0]
+    assert raw[lo : lo + 2] == struct.pack("<H", 0x3F80)  # 1.0
+    raw[lo : lo + 2] = struct.pack("<H", 0x3BA4 ^ 0x4000)  # 0.005 with one bit flipped: about 1.7e36, still finite
+
+    _RangeHandler.files = {"/flipped.safetensors": bytes(raw), "/clean.safetensors": _build_st_bytes()}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        clean = audit_remote_safetensors(f"{base}/clean.safetensors")
+        res = audit_remote_safetensors(f"{base}/flipped.safetensors")
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=1.0)
+
+    assert clean["status"] == "PASS_PARTIAL"
+    assert clean["summary"]["outlier_scales"] == 0
+    assert res["status"] == "WARN"
+    assert res["summary"]["nonfinite_total"] == 0
+    assert res["summary"]["outlier_scales"] == 1
+    assert any("finite scale(s)" in r for r in res["reasons"])
+
+
 class _NoRange200Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         body = b"0" * 128
