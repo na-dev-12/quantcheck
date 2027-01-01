@@ -317,6 +317,35 @@ def _load_json_reject_dupes(raw: bytes) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"), object_pairs_hook=_hook)
 
 
+def parse_safetensors_header(raw_header: bytes, label: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Parse header JSON into (metadata, tensors). A header of the wrong shape raises ValueError."""
+    try:
+        header = _load_json_reject_dupes(raw_header)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{label}: safetensors header is not valid JSON ({exc})") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"{label}: safetensors header is a JSON {type(header).__name__}, expected an object")
+    metadata = header.pop("__metadata__", {})
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{label}: __metadata__ is a JSON {type(metadata).__name__}, expected an object")
+    return metadata, header
+
+
+def _tensor_entry_problem(spec: Any) -> str | None:
+    """Say what is wrong with one header entry, or None if it has a dtype, a shape and two offsets."""
+    if not isinstance(spec, dict):
+        return "entry is not an object"
+    if not isinstance(spec.get("dtype"), str):
+        return f"missing or invalid dtype {spec.get('dtype')!r}"
+    shape = spec.get("shape")
+    if not isinstance(shape, list) or not all(type(d) is int for d in shape):
+        return f"missing or invalid shape {shape!r}"
+    offsets = spec.get("data_offsets")
+    if not isinstance(offsets, list) or len(offsets) != 2 or not all(type(x) is int for x in offsets):
+        return f"missing or invalid data_offsets {offsets!r}"
+    return None
+
+
 def read_safetensors_header(path: Path) -> tuple[int, bytes, dict[str, Any], dict[str, Any]]:
     """Read and validate safetensors binary header without loading payload into RAM."""
     file_size = path.stat().st_size
@@ -327,8 +356,11 @@ def read_safetensors_header(path: Path) -> tuple[int, bytes, dict[str, Any], dic
         if 8 + header_len > file_size:
             raise ValueError(f"{path}: header_len={header_len} exceeds file_size={file_size}")
         raw_header = f.read(header_len)
-    header = _load_json_reject_dupes(raw_header)
-    metadata = header.pop("__metadata__", {})
+    metadata, header = parse_safetensors_header(raw_header, str(path))
+    for name, spec in header.items():
+        problem = _tensor_entry_problem(spec)
+        if problem:
+            raise ValueError(f"{path}: tensor {name!r}: {problem}")
     return 8 + header_len, raw_header, metadata, header
 
 

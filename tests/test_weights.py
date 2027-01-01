@@ -650,3 +650,28 @@ def test_single_scale_is_judged_by_the_ceiling_only(tmp_path: Path) -> None:
     res = audit_weights(path)
     assert res["status"] == "WARN"
     assert res["summary"]["outlier_scales"] == 1
+
+
+def _write_raw_header(path: Path, header_json: str, payload: bytes = b"") -> Path:
+    hb = header_json.encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(hb)) + hb + payload)
+    return path
+
+
+def test_malformed_headers_raise_a_clear_error(tmp_path: Path) -> None:
+    import pytest
+
+    two_floats = struct.pack("<2f", 1.0, 2.0)
+    cases = {
+        "list.safetensors": ("[1,2,3]", b"", "expected an object"),
+        "notjson.safetensors": ("{not json", b"", "not valid JSON"),
+        "entry.safetensors": ('{"a.scales":"oops"}', b"", "entry is not an object"),
+        "nooffsets.safetensors": ('{"a.scales":{"dtype":"F32","shape":[2]}}', two_floats, "data_offsets"),
+        "badshape.safetensors": ('{"a.scales":{"dtype":"F32","shape":"x","data_offsets":[0,8]}}', two_floats, "shape"),
+        "nodtype.safetensors": ('{"a.scales":{"shape":[2],"data_offsets":[0,8]}}', two_floats, "dtype"),
+        "meta.safetensors": ('{"__metadata__":[1]}', b"", "__metadata__"),
+    }
+    for fname, (header_json, payload, needle) in cases.items():
+        path = _write_raw_header(tmp_path / fname, header_json, payload)
+        with pytest.raises(ValueError, match=needle):
+            audit_weights(path)

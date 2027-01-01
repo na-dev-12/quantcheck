@@ -45,6 +45,7 @@ from .weights import (
     _is_scale_tensor_name,
     _scan_float_bytes,
     outlier_scale_reason,
+    parse_safetensors_header,
 )
 
 _HF_BASE_URL = "https://huggingface.co"
@@ -400,6 +401,9 @@ def _validate_remote_layout(
         shape = spec.get("shape")
         offsets = spec.get("data_offsets")
         dtype = spec.get("dtype")
+        if not isinstance(dtype, str):
+            errors.append(f"{name}: missing or invalid dtype {dtype!r}")
+            continue
         if not isinstance(shape, list) or not all(isinstance(d, int) and d >= 0 for d in shape):
             errors.append(f"{name}: invalid shape {shape!r}")
             continue
@@ -518,8 +522,7 @@ def _scan_remote_shard(
     active_etag = etag2 or etag
     data_offset = 8 + header_len
 
-    header = _load_json_reject_dupes(raw_header)
-    metadata = header.pop("__metadata__", {})
+    metadata, header = parse_safetensors_header(raw_header, url)
     layout_errors = _validate_remote_layout(header, data_offset, total_file_bytes)
 
     dtype_counts: dict[str, int] = {}

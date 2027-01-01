@@ -287,7 +287,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     token=args.token,
                     workers=args.workers,
                 )
-            except (OSError, RuntimeError, http.client.HTTPException, urllib.error.URLError) as exc:
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
+                # A file that cannot be parsed is a result (ERROR, exit 2), not a usage mistake.
                 err_msg = f"{type(exc).__name__}: {exc}"
                 res = {
                     "gate": "weights",

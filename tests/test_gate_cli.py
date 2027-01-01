@@ -475,3 +475,25 @@ def test_cli_weights_operational_error_emits_error_json_and_exits_2(tmp_path: Pa
         srv.shutdown()
         srv.server_close()
 
+
+
+def test_weights_cli_reports_unparseable_files_as_error_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    two_floats = struct.pack("<2f", 1.0, 2.0)
+    cases = {
+        "empty.safetensors": b"",
+        "text.safetensors": b"this is not a safetensors file at all, just text\n",
+        "list.safetensors": struct.pack("<Q", 7) + b"[1,2,3]",
+        "nooffsets.safetensors": struct.pack("<Q", 41) + b'{"a.scales":{"dtype":"F32","shape":[2]}} ' + two_floats,
+        "text.gguf": b"GGUF? no. just text\n",
+    }
+    for fname, raw in cases.items():
+        path = tmp_path / fname
+        path.write_bytes(raw)
+        out_json = tmp_path / (fname + ".json")
+        rc = main(["weights", str(path), "--json-out", str(out_json)])
+        printed = capsys.readouterr().out
+        assert rc == 2, fname
+        res = json.loads(out_json.read_text(encoding="utf-8"))
+        assert res["status"] == "ERROR", fname
+        assert res["reasons"] and fname in res["reasons"][0] or "GGUF" in res["reasons"][0], fname
+        assert json.loads(printed)["status"] == "ERROR", fname
