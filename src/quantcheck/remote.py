@@ -42,6 +42,7 @@ from .weights import (
     FLOAT_DTYPES,
     _detect_quant_config,
     _extract_tie_word_embeddings,
+    _is_quant_bias_name,
     _is_scale_tensor_name,
     _scan_float_bytes,
     outlier_scale_reason,
@@ -606,9 +607,10 @@ def _scan_remote_shard(
     zero_scale_detail: dict[str, dict[str, Any]] = {}
     subnormal_scale_detail: dict[str, dict[str, Any]] = {}
     outlier_scale_detail: dict[str, dict[str, Any]] = {}
+    outlier_bias_detail: dict[str, dict[str, Any]] = {}
     total_nonfinite = total_nan = total_pos_inf = total_neg_inf = 0
     total_invalid_scales = total_zero_scales = total_subnormal_scales = total_scale_elements = 0
-    total_outlier_scales = 0
+    total_outlier_scales = total_outlier_biases = 0
 
     for (g_lo, _g_hi, items), (chunk, g_total, g_etag) in zip(groups, fetched_groups):
         etags_seen.append(g_etag)
@@ -623,6 +625,8 @@ def _scan_remote_shard(
             use_nvfp4_ue4m3 = spec["_nvfp4_ue4m3"]
             if use_nvfp4_ue4m3:
                 st = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale, nvfp4_unsigned_scale=True)
+            elif _is_quant_bias_name(name, header):
+                st = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale, check_outliers=True)
             else:
                 st = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale)
             n_elem = math.prod(spec["shape"])
@@ -669,14 +673,19 @@ def _scan_remote_shard(
                         "size": n_elem,
                     }
                     total_subnormal_scales += st["subnormal"]
-                if st.get("outlier", 0) > 0:
-                    outlier_scale_detail[name] = {
-                        "outlier": st["outlier"],
-                        "size": n_elem,
-                        "largest_abs": st["largest_abs"],
-                        "median_abs": st["median_abs"],
-                    }
+            if st.get("outlier", 0) > 0:
+                entry = {
+                    "outlier": st["outlier"],
+                    "size": n_elem,
+                    "largest_abs": st["largest_abs"],
+                    "median_abs": st["median_abs"],
+                }
+                if is_scale:
+                    outlier_scale_detail[name] = entry
                     total_outlier_scales += st["outlier"]
+                else:
+                    outlier_bias_detail[name] = entry
+                    total_outlier_biases += st["outlier"]
 
     object_identity_verified = bool(
         etags_seen
@@ -711,6 +720,7 @@ def _scan_remote_shard(
         "zero_scale_detail": zero_scale_detail,
         "subnormal_scale_detail": subnormal_scale_detail,
         "outlier_scale_detail": outlier_scale_detail,
+        "outlier_bias_detail": outlier_bias_detail,
         "nonfinite_total": total_nonfinite,
         "nan_total": total_nan,
         "pos_inf_total": total_pos_inf,
@@ -719,6 +729,7 @@ def _scan_remote_shard(
         "zero_scales": total_zero_scales,
         "subnormal_scales": total_subnormal_scales,
         "outlier_scales": total_outlier_scales,
+        "outlier_biases": total_outlier_biases,
         "scale_elements": total_scale_elements,
     }
 
@@ -910,6 +921,7 @@ def audit_remote_safetensors(
     zero_scale_detail: dict[str, dict[str, Any]] = {}
     subnormal_scale_detail: dict[str, dict[str, Any]] = {}
     outlier_scale_detail: dict[str, dict[str, Any]] = {}
+    outlier_bias_detail: dict[str, dict[str, Any]] = {}
     seen_tensor_owner: dict[str, str] = {}
     all_tensor_names: set[str] = set()
     all_tensor_specs: dict[str, dict[str, Any]] = {}
@@ -926,7 +938,7 @@ def audit_remote_safetensors(
     total_file_bytes_acc = 0
     total_nonfinite = total_nan = total_pos_inf = total_neg_inf = 0
     total_invalid_scales = total_zero_scales = total_subnormal_scales = total_scale_elements = 0
-    total_outlier_scales = 0
+    total_outlier_scales = total_outlier_biases = 0
     any_missing_shard = False
 
     for sr in shard_results:
@@ -968,6 +980,8 @@ def audit_remote_safetensors(
             subnormal_scale_detail[shard_key_map.get(t_name, t_name)] = detail
         for t_name, detail in (sr.get("outlier_scale_detail") or {}).items():
             outlier_scale_detail[shard_key_map.get(t_name, t_name)] = detail
+        for t_name, detail in (sr.get("outlier_bias_detail") or {}).items():
+            outlier_bias_detail[shard_key_map.get(t_name, t_name)] = detail
 
         total_tensors += sr["tensor_count"]
         total_scanned_tensors += sr["scanned_tensors"]
@@ -989,6 +1003,7 @@ def audit_remote_safetensors(
         total_zero_scales += sr["zero_scales"]
         total_subnormal_scales += sr["subnormal_scales"]
         total_outlier_scales += int(sr.get("outlier_scales") or 0)
+        total_outlier_biases += int(sr.get("outlier_biases") or 0)
         total_scale_elements += sr["scale_elements"]
 
         shard_summaries.append(
@@ -1110,6 +1125,10 @@ def audit_remote_safetensors(
         if status == "PASS_PARTIAL":
             status = "WARN"
         reasons.append(outlier_scale_reason(outlier_scale_detail))
+    if total_outlier_biases > 0:
+        if status == "PASS_PARTIAL":
+            status = "WARN"
+        reasons.append(outlier_scale_reason(outlier_bias_detail, "bias value"))
     if tied_head_warning:
         if status == "PASS_PARTIAL":
             status = "WARN"
@@ -1199,6 +1218,8 @@ def audit_remote_safetensors(
             "subnormal_scale_tensors": len(subnormal_scale_detail),
             "outlier_scales": total_outlier_scales,
             "outlier_scale_tensors": len(outlier_scale_detail),
+            "outlier_biases": total_outlier_biases,
+            "outlier_bias_tensors": len(outlier_bias_detail),
             "tie_word_embeddings": tie_declared,
             "has_lm_head_tensor": has_lm_head,
         },
@@ -1207,6 +1228,7 @@ def audit_remote_safetensors(
         "zero_scale_detail": zero_scale_detail,
         "subnormal_scale_detail": subnormal_scale_detail,
         "outlier_scale_detail": outlier_scale_detail,
+        "outlier_bias_detail": outlier_bias_detail,
     }
 
 

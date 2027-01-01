@@ -60,7 +60,12 @@ def _is_scale_tensor_name(name: str) -> bool:
     return name in _SCALE_EXACT_NAMES or name.endswith(_SCALE_SUFFIXES)
 
 
-# A finite scale can still be absurd: one flipped exponent bit turns -0.005 into -1.7e36.
+def _is_quant_bias_name(name: str, header: dict[str, Any]) -> bool:
+    """True for a `.biases` tensor that sits next to a `.scales` tensor (MLX affine quantization)."""
+    return name.endswith(".biases") and (name[: -len(".biases")] + ".scales") in header
+
+
+# A finite scale or bias can still be absurd: one flipped exponent bit turns -0.005 into -1.7e36.
 # Both limits are deliberately loose and only ever produce WARN.
 OUTLIER_SCALE_RATIO = 1.0e6
 OUTLIER_SCALE_CEILING = 1.0e15
@@ -83,7 +88,7 @@ def _magnitude_bins(dtype: str) -> tuple[np.ndarray, int, int]:
 
 
 def _outlier_scale_stats(hist: np.ndarray, dtype: str) -> dict[str, Any]:
-    """Count finite scales far above their tensor's median, or above an absolute ceiling.
+    """Count finite values far above their tensor's median, or above an absolute ceiling.
 
     Zeros and subnormals are left out of the median; they are reported separately.
     """
@@ -101,12 +106,12 @@ def _outlier_scale_stats(hist: np.ndarray, dtype: str) -> dict[str, Any]:
     return {"outlier": int(pop[flagged].sum()), "median_abs": median, "largest_abs": largest}
 
 
-def outlier_scale_reason(detail: dict[str, dict[str, Any]]) -> str:
+def outlier_scale_reason(detail: dict[str, dict[str, Any]], what: str = "scale") -> str:
     """One line naming the worst tensor, for the reasons list."""
     total = sum(int(d["outlier"]) for d in detail.values())
     worst_name, worst = max(detail.items(), key=lambda kv: kv[1]["largest_abs"])
     return (
-        f"{total:,} finite scale(s) across {len(detail)} tensor(s) are more than "
+        f"{total:,} finite {what}(s) across {len(detail)} tensor(s) are more than "
         f"{OUTLIER_SCALE_RATIO:,.0f}x their tensor's median or above {OUTLIER_SCALE_CEILING:g} "
         f"(largest about {worst['largest_abs']:.3g} in {worst_name}, median there about {worst['median_abs']:.3g})"
     )
@@ -371,8 +376,12 @@ def _scan_float_bytes(
     chunk_elems: int = 4_194_304,
     *,
     nvfp4_unsigned_scale: bool = False,
+    check_outliers: bool | None = None,
 ) -> dict[str, int]:
-    """Scan BF16/F16/F32/F64/F8_E4M3/F8_E5M2/F8_E8M0 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal."""
+    """Scan BF16/F16/F32/F64/F8_E4M3/F8_E5M2/F8_E8M0 tensor bytes in bounded chunks for NaN, Inf, zero, and subnormal.
+
+    Scale tensors also get the finite-outlier check. Pass check_outliers=True to run it on another tensor.
+    """
     out: dict[str, Any] = {
         "nan": 0,
         "pos_inf": 0,
@@ -381,7 +390,8 @@ def _scan_float_bytes(
         "zero": 0,
         "subnormal": 0,
     }
-    mag_hist = np.zeros(_MAG_BINS, dtype=np.int64) if (is_scale and dtype in _OUTLIER_DTYPES) else None
+    want_outliers = is_scale if check_outliers is None else check_outliers
+    mag_hist = np.zeros(_MAG_BINS, dtype=np.int64) if (want_outliers and dtype in _OUTLIER_DTYPES) else None
     if dtype == "F8_E4M3":
         if is_scale and nvfp4_unsigned_scale:
             # NVFP4 unsigned UE4M3 scale: 0x7F/0xFF are NaN, 0x80..0xFE have an invalid sign bit, 0x00 zero, 0x01..0x07 subnormal.
@@ -635,6 +645,7 @@ def audit_weights(
     zero_scale_tensors: dict[str, dict[str, int]] = {}
     subnormal_scale_tensors: dict[str, dict[str, int]] = {}
     outlier_scale_tensors: dict[str, dict[str, Any]] = {}
+    outlier_bias_tensors: dict[str, dict[str, Any]] = {}
     unknown_dtype_tensors: dict[str, str] = {}
     value_scanned_tensors = 0
     constant_group_tensors: dict[str, dict[str, int]] = {}
@@ -653,6 +664,7 @@ def audit_weights(
     total_zero_scales = 0
     total_subnormal_scales = 0
     total_outlier_scales = 0
+    total_outlier_biases = 0
     total_scale_elements = 0
     total_nonzero_constant_groups = 0
     total_all_zero_groups = 0
@@ -740,8 +752,11 @@ def audit_weights(
 
             if scan_dtype is not None:
                 value_scanned_tensors += 1
+                is_quant_bias = _is_quant_bias_name(name, header)
                 if use_nvfp4_ue4m3:
                     stats = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale, nvfp4_unsigned_scale=True)
+                elif is_quant_bias:
+                    stats = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale, check_outliers=True)
                 else:
                     stats = _scan_float_bytes(buf, scan_dtype, is_scale=is_scale)
                 n_elem = math.prod(spec["shape"])
@@ -788,14 +803,19 @@ def audit_weights(
                             "size": n_elem,
                         }
                         total_subnormal_scales += stats["subnormal"]
-                    if stats.get("outlier", 0) > 0:
-                        outlier_scale_tensors[t_key] = {
-                            "outlier": stats["outlier"],
-                            "size": n_elem,
-                            "largest_abs": stats["largest_abs"],
-                            "median_abs": stats["median_abs"],
-                        }
+                if stats.get("outlier", 0) > 0:
+                    entry = {
+                        "outlier": stats["outlier"],
+                        "size": n_elem,
+                        "largest_abs": stats["largest_abs"],
+                        "median_abs": stats["median_abs"],
+                    }
+                    if is_scale:
+                        outlier_scale_tensors[t_key] = entry
                         total_outlier_scales += stats["outlier"]
+                    else:
+                        outlier_bias_tensors[t_key] = entry
+                        total_outlier_biases += stats["outlier"]
 
             if dtype == "U32" and name.endswith(".weight"):
                 prefix = name[: -len(".weight")]
@@ -1016,6 +1036,10 @@ def audit_weights(
         if status == "PASS":
             status = "WARN"
         reasons.append(outlier_scale_reason(outlier_scale_tensors))
+    if total_outlier_biases > 0:
+        if status == "PASS":
+            status = "WARN"
+        reasons.append(outlier_scale_reason(outlier_bias_tensors, "bias value"))
     if unknown_dtype_tensors:
         if status == "PASS":
             status = "WARN"
@@ -1083,6 +1107,8 @@ def audit_weights(
             "subnormal_scale_tensors": len(subnormal_scale_tensors),
             "outlier_scales": total_outlier_scales,
             "outlier_scale_tensors": len(outlier_scale_tensors),
+            "outlier_biases": total_outlier_biases,
+            "outlier_bias_tensors": len(outlier_bias_tensors),
             "checked_4bit_groups": total_checked_groups,
             "constant_code_groups": total_nonzero_constant_groups + total_all_zero_groups,
             "nonzero_constant_groups": total_nonzero_constant_groups,
@@ -1098,6 +1124,7 @@ def audit_weights(
         "zero_scale_detail": zero_scale_tensors,
         "subnormal_scale_detail": subnormal_scale_tensors,
         "outlier_scale_detail": outlier_scale_tensors,
+        "outlier_bias_detail": outlier_bias_tensors,
         "unknown_dtype_detail": unknown_dtype_tensors,
         "constant_group_detail": constant_group_tensors,
     }

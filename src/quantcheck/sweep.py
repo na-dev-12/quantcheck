@@ -293,7 +293,7 @@ def render_sweep_markdown(report: dict[str, Any]) -> str:
             inv = int(rs.get("invalid_scales") or 0)
             zs = int(rs.get("zero_scales") or 0)
             sub = int(rs.get("subnormal_scales") or 0)
-            outl = int(rs.get("outlier_scales") or 0)
+            outl = int(rs.get("outlier_scales") or 0) + int(rs.get("outlier_biases") or 0)
             nz = int(rs.get("nonzero_constant_groups") or 0)
             unk = int(rs.get("unknown_tensor_count") or 0)
             cci = int(rs.get("config_contract_issues") or 0)
@@ -315,7 +315,7 @@ def render_sweep_markdown(report: dict[str, Any]) -> str:
             if sub:
                 findings.append(f"{sub:,} subnormal scales")
             if outl:
-                findings.append(f"{outl:,} outlier scales")
+                findings.append(f"{outl:,} absurd scales or biases")
             if nz:
                 findings.append(f"{nz:,} dead 4-bit groups")
             if unk:

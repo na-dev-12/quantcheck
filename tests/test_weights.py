@@ -654,6 +654,46 @@ def test_single_scale_is_judged_by_the_ceiling_only(tmp_path: Path) -> None:
     assert res["summary"]["outlier_scales"] == 1
 
 
+def test_one_flipped_exponent_bit_in_an_mlx_bias_warns(tmp_path: Path) -> None:
+    rng = np.random.default_rng(1)
+    scales = _f32_to_bf16_u16(rng.uniform(0.002, 0.02, size=256).astype(np.float32))
+    biases = _f32_to_bf16_u16(rng.uniform(0.02, 0.09, size=256).astype(np.float32))
+    biases[0] = 0x3D39  # about 0.045
+
+    def write(b: np.ndarray) -> Path:
+        path = tmp_path / "model.safetensors"
+        _write_safetensors(
+            path,
+            {
+                "model.layers.0.mlp.fc.scales": ("BF16", [256, 1], scales.tobytes()),
+                "model.layers.0.mlp.fc.biases": ("BF16", [256, 1], b.tobytes()),
+            },
+        )
+        return path
+
+    assert audit_weights(write(biases))["status"] == "PASS"
+
+    biases[0] ^= 0x4000  # one bit: 0.045 becomes about 1.5e37, still finite
+    res = audit_weights(write(biases))
+    assert res["status"] == "WARN"
+    assert res["summary"]["nonfinite_total"] == 0
+    assert res["summary"]["outlier_scales"] == 0
+    assert res["summary"]["outlier_biases"] == 1
+    assert res["outlier_bias_detail"]["model.layers.0.mlp.fc.biases"]["largest_abs"] > 1e37
+    assert any("finite bias value(s)" in r for r in res["reasons"])
+
+
+def test_a_bias_with_no_scales_beside_it_is_not_judged_as_a_quantization_bias(tmp_path: Path) -> None:
+    # An ordinary float tensor that happens to be called ".biases" may hold any values.
+    vals = np.full(64, 0.01, dtype="<f4")
+    vals[3] = 1.0e30
+    path = tmp_path / "model.safetensors"
+    _write_safetensors(path, {"head.biases": ("F32", [64], vals.tobytes())})
+    res = audit_weights(path)
+    assert res["status"] == "PASS"
+    assert res["summary"]["outlier_biases"] == 0
+
+
 def test_file_with_nothing_to_check_does_not_pass(tmp_path: Path) -> None:
     ints = tmp_path / "ints.safetensors"
     _write_safetensors(ints, {"a.weight": ("U32", [2], struct.pack("<2I", 1, 2))})

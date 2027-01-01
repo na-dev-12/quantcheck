@@ -141,6 +141,32 @@ def test_remote_flags_one_flipped_exponent_bit_in_a_scale() -> None:
     assert any("finite scale(s)" in r for r in res["reasons"])
 
 
+def test_remote_flags_one_flipped_exponent_bit_in_a_bias() -> None:
+    raw = bytearray(_build_st_bytes())
+    hlen = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8 : 8 + hlen])
+    lo = 8 + hlen + header["layer.biases"]["data_offsets"][0]
+    assert raw[lo : lo + 2] == struct.pack("<H", 0xBF80)  # -1.0
+    raw[lo : lo + 2] = struct.pack("<H", 0x3D39 ^ 0x4000)  # 0.045 with one bit flipped: about 1.5e37, still finite
+
+    _RangeHandler.files = {"/flipped.safetensors": bytes(raw)}
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = audit_remote_safetensors(f"http://127.0.0.1:{server.server_port}/flipped.safetensors")
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=1.0)
+
+    assert res["status"] == "WARN"
+    assert res["summary"]["nonfinite_total"] == 0
+    assert res["summary"]["outlier_scales"] == 0
+    assert res["summary"]["outlier_biases"] == 1
+    assert any("finite bias value(s)" in r for r in res["reasons"])
+
+
 class _NoRange200Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         body = b"0" * 128
