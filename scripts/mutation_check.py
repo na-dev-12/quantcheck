@@ -151,8 +151,8 @@ BUGS: list[Bug] = [
     Bug(
         "Zero scales do not warn",
         "weights.py",
-        '        elif status == "PASS":\n            status = "WARN"\n        forensics_note = ""\n',
-        '        elif False:\n            status = "WARN"\n        forensics_note = ""\n',
+        '        elif status == "PASS":\n            status = "WARN"\n        pattern_note = ""\n',
+        '        elif False:\n            status = "WARN"\n        pattern_note = ""\n',
     ),
     Bug(
         "A header entry with no offsets is accepted",
