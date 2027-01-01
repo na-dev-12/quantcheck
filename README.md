@@ -79,7 +79,7 @@ pytest
 python scripts/mutation_check.py
 ```
 
-`pytest` runs 133 tests, and 2 of them need MLX on Apple Silicon and skip elsewhere. The mutation check plants 38 bugs in a copy of the checker, one at a time, and confirms the tests catch each one. Its last line reads `mutation check: 38 planted bugs, 38 caught`. CI runs both.
+`pytest` runs 134 tests, and 2 of them need MLX on Apple Silicon and skip elsewhere. The mutation check plants 38 bugs in a copy of the checker, one at a time, and confirms the tests catch each one. Its last line reads `mutation check: 38 planted bugs, 38 caught`. CI runs both.
 
 ## More
 
