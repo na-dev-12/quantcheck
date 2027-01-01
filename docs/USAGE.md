@@ -71,7 +71,7 @@ quantcheck fingerprint /path/to/quantized-ckpt --mlx-probe --compare /path/to/ba
 
 Local `--compare` matches tensors across every safetensors file per checkpoint, validates `model.safetensors.index.json` when present (without opening paths outside discovered files), and detects shards replaced mid-comparison. Duplicate names or inconsistent file assignments stop `fingerprint` with exit 2, while `gate` records an advisory error. For every path and hash, read `shards_a` and `shards_b` under `diff` (or `runtime_diagnostics.fingerprint.diff` in `gate`), since the legacy `path_a`, `sha256_a`, `path_b` and `sha256_b` describe only file one.
 
-### Portable & Remote Adapters (GGUF, Remote HTTP `206` GGUF, Multi-Shard `hf://` Range, Hub Sweeps & OpenAI HTTP)
+### GGUF, remote files, Hub sweeps and OpenAI-compatible servers
 
 JSON outputs from GGUF, remote Range, and OpenAI-compatible paths include `"experimental": true` to indicate partial-download or format-specific coverage boundaries.
 
