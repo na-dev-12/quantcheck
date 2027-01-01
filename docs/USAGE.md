@@ -108,7 +108,7 @@ quantcheck memory run.log --baseline baseline.log --budget-mib 12600
 | `PASS_PARTIAL` | Executed gates passed, but one or more gates were skipped, used unbound external traces, or ran with partial coverage (e.g. `--offline`, no `--ref`, GGUF/remote target, missing MLX) | `0` | `2` |
 | `WARN` | Non-fatal warning (e.g. unconstrained prompt mass `< 50%`, duplicate `lm_head`, KL warn band, valid exact-zero or subnormal scale, a finite scale or bias far outside its tensor's range, a file with nothing to check, an unknown dtype, `fingerprint --compare` finding that two checkpoints differ, `config.json` warning such as `missing_kv_cache_scales`, unscanned GGUF layout) | `0` | `2` |
 | `FAIL` | Blocking artifact, structural quantization contract failure, or deployment budget failure | `2` | `2` |
-| `ERROR` / `UNSUPPORTED` | Gate execution error, incompatible tokenizers, zero scannable remote tensors, or unrecognized status (fail-closed) | `2` | `2` |
+| `ERROR` / `UNSUPPORTED` | Gate execution error, a model file that cannot be parsed, incompatible tokenizers, zero scannable remote tensors, or unrecognized status (fail-closed) | `2` | `2` |
 
 Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advisory errors never discard the artifact verdict or JSON report. When `weights` fails, `gate` short-circuits immediately without loading MLX or running downstream diagnostics.
 
@@ -131,3 +131,13 @@ Runtime diagnostics (`batch`, `fingerprint`) run inside exception guards so advi
 - Local multi-shard `fingerprint --compare` and `gate --compare` scan every `.safetensors` file in each directory (expecting one checkpoint per directory, validating `model.safetensors.index.json` when present without opening index-supplied paths) and unpack MLX 4-bit triples (`U32` weights with `.scales`/`.biases`, 8 nibbles per word); non-4-bit MLX bitwidths are not separately decoded from `config.json`, and multi-GB throughput and peak RSS on 8B–70B+ sharded directories remain untested. The reusable GitHub Action requires POSIX runners (`ubuntu-latest` / `macos-latest`).
 - Remote `hf://` safetensors scanning inspects headers, `config.json`, `model.safetensors.index.json`, and eligible float/scale/bias/norm tensors via HTTP `206` Range requests (emitting `PASS_PARTIAL` when clean), skipping packed integer/FP4 weight bodies and large non-scale float tensors (such as large `F8_E4M3` weight matrices). In my 35-repo Hub census (`1,533.67 GB` of files), the share of bytes read ranged from `0.001%` (FP8 diffusion) and `0.02%–0.22%` (FP8 LLMs & large remote GGUFs) to `4.0%–9.5%` (NVFP4/MXFP4) and `10.5%–11.2%` (MLX 4-bit group-64). Run local `quantcheck weights` on disk when full packed weight bodies or large FP8 weight matrices must also be verified element-by-element.
 - Passing `quantcheck` is a pre-upload integrity check, not a substitute for full generative coding, math, or long-context evaluation.
+
+## Tests and CI
+
+```sh
+pip install -e ".[dev]"
+pytest -v
+python scripts/mutation_check.py
+```
+
+The suite runs in portable NumPy-only Linux CI across Python 3.10, 3.11, and 3.12. The `2` skipped tests require local Apple Silicon MLX. The mutation check runs on Python 3.12: it plants one bug at a time in a temporary copy of the package and fails if the tests still pass. CI also runs an isolated wheel build test (verifying `LICENSE` and `py.typed`) and a `test-action` job exercising `./` against clean/planted-NaN safetensors/GGUF fixtures and multi-target `sweep` reports.
