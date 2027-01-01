@@ -34,6 +34,19 @@ def _to_f32(arr: np.ndarray, dtype: str) -> np.ndarray:
     return arr.astype(np.float32)
 
 
+def _bits(arr: np.ndarray) -> np.ndarray:
+    """The same elements as unsigned integers, so a NaN equals the same NaN and +0.0 differs from -0.0."""
+    return arr if arr.dtype.kind == "u" else arr.view(f"<u{arr.dtype.itemsize}")
+
+
+def _differs(a: np.ndarray, a_dtype: str, b: np.ndarray, b_dtype: str) -> np.ndarray:
+    """Where two scale or bias blocks differ: by bits for one dtype, by float32 value (NaN equal to NaN) for two."""
+    if a_dtype == b_dtype:
+        return _bits(a) != _bits(b)
+    fa, fb = _to_f32(a, a_dtype), _to_f32(b, b_dtype)
+    return (fa != fb) & ~(np.isnan(fa) & np.isnan(fb))
+
+
 def run_affine_tiebreak_probe_mlx() -> dict[str, Any]:
     """Run the 64-element affine 4-bit tie-break witness on CPU and GPU streams.
 
@@ -297,8 +310,8 @@ def _compare_shards(
             sa_dt == sb_dt
             and ba_dt == bb_dt
             and np.array_equal(wa_all, wb_all)
-            and np.array_equal(sa_all, sb_all)
-            and np.array_equal(ba_all, bb_all)
+            and np.array_equal(_bits(sa_all), _bits(sb_all))
+            and np.array_equal(_bits(ba_all), _bits(bb_all))
         ):
             continue
 
@@ -312,8 +325,8 @@ def _compare_shards(
             ba_blk = ba_all[r0:r1]
             bb_blk = bb_all[r0:r1]
 
-            s_diff = (sa_blk != sb_blk) if sa_dt == sb_dt else (_to_f32(sa_blk, sa_dt) != _to_f32(sb_blk, sb_dt))
-            b_diff = (ba_blk != bb_blk) if ba_dt == bb_dt else (_to_f32(ba_blk, ba_dt) != _to_f32(bb_blk, bb_dt))
+            s_diff = _differs(sa_blk, sa_dt, sb_blk, sb_dt)
+            b_diff = _differs(ba_blk, ba_dt, bb_blk, bb_dt)
             w_grp_diff = np.any((wa != wb).reshape(r1 - r0, n_groups, words_per_group), axis=2)
             g_diff = s_diff | b_diff | w_grp_diff
 
@@ -368,7 +381,7 @@ def _compare_shards(
 
     a.check()
     b.check()
-    # PASS here means the two checkpoints hold the same tensors, byte for byte. Anything else is WARN.
+    # PASS here means no scale, bias, code or other tensor differs between the two checkpoints. Anything else is WARN.
     identical = not (changed_scales or changed_biases or changed_codes or changed_decoded_f32 or changed_float_tensors)
     return {
         "gate": "fingerprint_diff",

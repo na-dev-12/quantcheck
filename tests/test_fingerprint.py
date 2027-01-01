@@ -356,3 +356,37 @@ def test_compare_says_warn_when_files_differ_and_pass_when_only_the_layout_diffe
 
     assert main(["fingerprint", str(a), "--compare", str(changed), "--strict"]) == 2
     capsys.readouterr()
+
+
+def test_compare_of_a_nan_checkpoint_with_its_own_copy_says_they_match(tmp_path: Path) -> None:
+    def tensors(dtype: str, np_dtype: str, bias: float) -> dict[str, tuple[str, list[int], bytes]]:
+        return {
+            "m.weight": ("U32", [1, 8], _pack_64_nibbles([0, 1, 2, 3] * 16).tobytes()),
+            "m.scales": (dtype, [1, 1], np.array([[np.nan]], dtype=np_dtype).tobytes()),
+            "m.biases": (dtype, [1, 1], np.array([[bias]], dtype=np_dtype).tobytes()),
+        }
+
+    for dtype, np_dtype in (("F16", "<f2"), ("F32", "<f4")):
+        original = tmp_path / f"original_{dtype}.safetensors"
+        copy = tmp_path / f"copy_{dtype}.safetensors"
+        edited = tmp_path / f"edited_{dtype}.safetensors"
+        _write_st(original, tensors(dtype, np_dtype, -np.inf))
+        _write_st(copy, tensors(dtype, np_dtype, -np.inf))
+        _write_st(edited, tensors(dtype, np_dtype, 0.5))
+
+        same = diff_quantized_safetensors(original, copy)
+        assert same["status"] == "PASS"
+        assert same["summary"]["identical"] is True
+        assert same["summary"]["changed_scales"] == 0
+        assert same["summary"]["changed_decoded_f32"] == 0
+
+        # A real edit next to the NaN is still reported, and the NaN itself is not.
+        changed = diff_quantized_safetensors(original, edited)
+        assert changed["status"] == "WARN"
+        assert changed["summary"]["changed_scales"] == 0
+        assert changed["summary"]["changed_biases"] == 1
+
+    # The same NaN stored as F16 on one side and F32 on the other is not a change either.
+    mixed = diff_quantized_safetensors(tmp_path / "original_F16.safetensors", tmp_path / "copy_F32.safetensors")
+    assert mixed["summary"]["identical"] is True
+    assert mixed["summary"]["changed_scales"] == 0
