@@ -543,3 +543,25 @@ def test_weights_summary_prints_a_short_verdict_and_still_writes_the_json(
 
     assert main(["weights", str(flipped), "--summary", "--strict"]) == 2
     assert capsys.readouterr().out.startswith(f"WARN  {flipped}\n")
+
+
+def test_summary_of_a_remote_scan_says_how_much_was_read() -> None:
+    from quantcheck.demo import summary_lines
+
+    res = {
+        "status": "PASS_PARTIAL",
+        "reasons": ["partial coverage"],
+        "summary": {
+            "tensor_count": 704,
+            "scale_elements": 9312256,
+            "nonfinite_total": 0,
+            "bytes_downloaded": 37_500_000,
+            "total_file_bytes": 335_450_584,
+        },
+    }
+    assert summary_lines(res, "hf://org/repo") == [
+        "PASS_PARTIAL hf://org/repo",
+        "      704 tensors, 9,312,256 scales, 0 NaN or Inf",
+        "      read 37.5 MB of 335.5 MB",
+        "      partial coverage",
+    ]

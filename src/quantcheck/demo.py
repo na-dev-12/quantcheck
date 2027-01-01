@@ -10,6 +10,7 @@ from typing import Any, TextIO
 
 import numpy as np
 
+from .sweep import _fmt_bytes
 from .weights import audit_weights
 
 _ROWS = 64
@@ -62,16 +63,17 @@ def build_demo_files(folder: Path) -> list[tuple[Path, str]]:
 
 
 def summary_lines(res: dict[str, Any], label: str) -> list[str]:
-    """A verdict a person can read: status and target, then one line per reason."""
+    """A verdict a person can read: status and target, what was looked at, then one line per reason."""
     lines = [f"{res.get('status', 'ERROR'):<5} {label}"]
-    reasons = [str(r) for r in (res.get("reasons") or [])]
-    if not reasons:
-        s = res.get("summary") or {}
-        reasons = [
-            f"{int(s.get('tensor_count') or 0):,} tensors, {int(s.get('scale_elements') or 0):,} scales, "
+    s = res.get("summary") or {}
+    if s:
+        lines.append(
+            f"      {int(s.get('tensor_count') or 0):,} tensors, {int(s.get('scale_elements') or 0):,} scales, "
             f"{int(s.get('nonfinite_total') or 0):,} NaN or Inf"
-        ]
-    lines.extend(f"      {r}" for r in reasons)
+        )
+    if s.get("bytes_downloaded") is not None and s.get("total_file_bytes"):
+        lines.append(f"      read {_fmt_bytes(s['bytes_downloaded'])} of {_fmt_bytes(s['total_file_bytes'])}")
+    lines.extend(f"      {r}" for r in (res.get("reasons") or []))
     return lines
 
 
