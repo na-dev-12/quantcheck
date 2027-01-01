@@ -64,7 +64,7 @@ It reads safetensors and GGUF files, on disk or over `hf://` and `https://`.
 | Nothing it could check, or a dtype it does not know | WARN |
 | A file it cannot parse | ERROR |
 
-More commands compare a quantized model with its unquantized parent on Apple Silicon: `kl`, `order`, `chat`, `runtime`, `fingerprint` and `gate`. They are in [docs/USAGE.md](docs/USAGE.md).
+There are more commands. `kl`, `order` and `chat` test how the model behaves, `fingerprint --compare` diffs two checkpoints, and `gate` runs the checks together. Some need MLX on Apple Silicon. They are in [docs/USAGE.md](docs/USAGE.md).
 
 ## What it does not check
 
