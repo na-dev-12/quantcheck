@@ -694,6 +694,25 @@ def test_a_bias_with_no_scales_beside_it_is_not_judged_as_a_quantization_bias(tm
     assert res["summary"]["outlier_biases"] == 0
 
 
+def test_nan_and_inf_fail_in_f16_f32_and_f64_tensors(tmp_path: Path) -> None:
+    for dtype, np_dt in (("F16", "<f2"), ("F32", "<f4"), ("F64", "<f8")):
+        clean = np.array([1.0, 0.5, -0.25, 2.0, 0.125], dtype=np_dt)
+        path = tmp_path / f"clean_{dtype}.safetensors"
+        _write_safetensors(path, {"model.norm.weight": (dtype, [5], clean.tobytes())})
+        assert audit_weights(path)["status"] == "PASS", dtype
+
+        for bad, key in ((np.nan, "nan_total"), (np.inf, "pos_inf_total"), (-np.inf, "neg_inf_total")):
+            vals = clean.copy()
+            vals[3] = bad
+            path = tmp_path / f"{key}_{dtype}.safetensors"
+            _write_safetensors(path, {"model.norm.weight": (dtype, [5], vals.tobytes())})
+            res = audit_weights(path)
+            assert res["status"] == "FAIL", (dtype, key)
+            assert res["summary"]["nonfinite_total"] == 1, (dtype, key)
+            assert res["summary"][key] == 1, (dtype, key)
+            assert res["nonfinite_detail"]["model.norm.weight"]["nonfinite"] == 1, (dtype, key)
+
+
 def test_file_with_nothing_to_check_does_not_pass(tmp_path: Path) -> None:
     ints = tmp_path / "ints.safetensors"
     _write_safetensors(ints, {"a.weight": ("U32", [2], struct.pack("<2I", 1, 2))})

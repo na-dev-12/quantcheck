@@ -541,6 +541,23 @@ def test_gguf_modern_chunk_boundary_empty_and_three_duplicates(tmp_path: Path, m
     assert set(res["subnormal_scale_detail"]) == {"dup.w", "chunk_dup.gguf:dup.w"}
 
 
+def test_gguf_f32_nan_and_inf_fail(tmp_path: Path) -> None:
+    clean = np.array([1.0, 0.5, -0.25, 2.0], dtype="<f4")
+    p = tmp_path / "clean_f32.gguf"
+    _write_synthetic_gguf(p, [("norm.weight", [4], 0, clean.tobytes())])
+    assert audit_gguf_weights(p)["status"] == "PASS"
+
+    for bad, key in ((np.nan, "nan_total"), (np.inf, "pos_inf_total"), (-np.inf, "neg_inf_total")):
+        vals = clean.copy()
+        vals[2] = bad
+        p = tmp_path / f"{key}.gguf"
+        _write_synthetic_gguf(p, [("norm.weight", [4], 0, vals.tobytes())])
+        res = audit_gguf_weights(p)
+        assert res["status"] == "FAIL", key
+        assert res["summary"]["nonfinite_total"] == 1, key
+        assert res["summary"][key] == 1, key
+
+
 def test_gguf_with_nothing_to_check_does_not_pass(tmp_path: Path) -> None:
     ints = tmp_path / "ints.gguf"
     _write_synthetic_gguf(ints, [("tok.ids", [4], 26, struct.pack("<4i", 1, 2, 3, 4))])
