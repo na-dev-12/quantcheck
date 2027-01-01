@@ -15,6 +15,7 @@ from . import __version__
 from .backends import OpenAICompatBackend
 from .batch import audit_batch_mlx, run_kernel_microprobes_mlx
 from .chat import audit_chat_mlx, audit_chat_openai_api, audit_chat_trace, load_prompts_tsv
+from .demo import run_demo, summary_lines
 from .fingerprint import audit_fingerprint
 from .gate import render_markdown_scorecard, run_release_gate
 from .html_report import render_html_report
@@ -107,7 +108,7 @@ def _emit(
 ) -> None:
     _validate_out_paths(json_out, md_out, html_out)
     text = json.dumps(payload, indent=2, allow_nan=False)
-    # Persist JSON receipt FIRST so Markdown/HTML rendering errors can never suppress machine output
+    # Write the JSON first so a Markdown or HTML rendering error can never suppress machine output
     if json_out:
         Path(json_out).write_text(text + "\n", encoding="utf-8")
 
@@ -128,10 +129,23 @@ def _emit(
         sys.stdout.write(text + "\n")
 
 
+def _emit_files(payload: dict, json_out: str | None, *, html_out: str | None = None) -> None:
+    """Write the JSON and HTML files, if asked for, and print nothing."""
+    _validate_out_paths(json_out, None, html_out)
+    if json_out:
+        Path(json_out).write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if html_out:
+        Path(html_out).write_text(render_html_report(payload), encoding="utf-8")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="quantcheck",
-        description="Pre-release behavioral, numerical, and reproducibility audit gate for quantized LLMs.",
+        description=(
+            "Check quantized model files for broken numbers before you upload or run them: "
+            "NaN, Inf, zero and absurd scales in safetensors and GGUF, local or on the Hugging Face Hub. "
+            "Start with `quantcheck demo`."
+        ),
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -146,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--json-out")
     pw.add_argument("--html-out", help="Optional path to write a self-contained interactive HTML report.")
     pw.add_argument("--strict", action="store_true", help="Exit 2 on WARN or PASS_PARTIAL in addition to FAIL/ERROR.")
+    pw.add_argument("--summary", action="store_true", help="Print a short verdict instead of the full JSON (use --json-out to keep the JSON).")
+
+    # demo
+    sub.add_parser("demo", help="Scan three tiny built-in checkpoints (clean, NaN scales, one flipped bit). No downloads.")
 
     # sweep
     ps = sub.add_parser("sweep", help="Multi-target Hub or local checkpoint integrity sweep with optional HTML/Markdown dashboards.")
@@ -299,8 +317,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "reasons": [err_msg],
                     "summary": {},
                 }
-            _emit(res, args.json_out, html_out=args.html_out)
+            if args.summary:
+                _emit_files(res, args.json_out, html_out=args.html_out)
+                sys.stdout.write("\n".join(summary_lines(res, str(args.target))) + "\n")
+            else:
+                _emit(res, args.json_out, html_out=args.html_out)
             return _exit_code(res["status"], args.strict)
+
+        if args.cmd == "demo":
+            return run_demo(sys.stdout)
 
         if args.cmd == "sweep":
             _validate_out_paths(args.json_out, args.md_out, args.html_out)

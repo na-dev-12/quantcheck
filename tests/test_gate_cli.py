@@ -497,3 +497,49 @@ def test_weights_cli_reports_unparseable_files_as_error_json(tmp_path: Path, cap
         assert res["status"] == "ERROR", fname
         assert res["reasons"] and fname in res["reasons"][0] or "GGUF" in res["reasons"][0], fname
         assert json.loads(printed)["status"] == "ERROR", fname
+
+
+def test_demo_scans_three_built_in_files_and_gets_the_three_verdicts(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["demo"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    verdicts = [ln.split()[:2] for ln in lines if not ln.startswith(" ")]
+    assert verdicts == [
+        ["PASS", "clean.safetensors"],
+        ["FAIL", "nan-scales.safetensors"],
+        ["WARN", "one-flipped-bit.safetensors"],
+    ]
+    assert any("6 nonfinite value(s)" in ln and "nan=3" in ln and "-inf=3" in ln for ln in lines)
+    assert any("1 finite scale(s)" in ln for ln in lines)
+
+
+def test_demo_exits_2_if_a_verdict_is_not_the_expected_one(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import quantcheck.demo as demo_mod
+
+    real = demo_mod.audit_weights
+    monkeypatch.setattr(demo_mod, "audit_weights", lambda path: {**real(path), "status": "PASS"})
+    assert main(["demo"]) == 2
+    assert "not the one this file should get" in capsys.readouterr().out
+
+
+def test_weights_summary_prints_a_short_verdict_and_still_writes_the_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from quantcheck.demo import build_demo_files
+
+    (clean, _), (broken, _), (flipped, _) = build_demo_files(tmp_path)
+
+    out_json = tmp_path / "out.json"
+    assert main(["weights", str(broken), "--summary", "--json-out", str(out_json)]) == 2
+    printed = capsys.readouterr().out
+    assert printed.startswith(f"FAIL  {broken}\n")
+    assert "6 nonfinite value(s)" in printed
+    assert "{" not in printed
+    assert json.loads(out_json.read_text(encoding="utf-8"))["status"] == "FAIL"
+
+    assert main(["weights", str(clean), "--summary"]) == 0
+    assert capsys.readouterr().out == f"PASS  {clean}\n      3 tensors, 64 scales, 0 NaN or Inf\n"
+
+    assert main(["weights", str(flipped), "--summary", "--strict"]) == 2
+    assert capsys.readouterr().out.startswith(f"WARN  {flipped}\n")
